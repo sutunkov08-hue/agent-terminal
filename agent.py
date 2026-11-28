@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 
 import requests
@@ -22,6 +23,7 @@ from tools import (
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 CHAT_MODEL = os.environ.get("AGENT_MODEL", "qwen2.5:7b")
 VISION_MODEL = os.environ.get("AGENT_VISION_MODEL", "llava:7b")
+FALLBACK_MODEL = "qwen2.5:3b"
 CONFIRM_COMMANDS = "--yes" not in sys.argv
 
 TOOLS = [
@@ -188,6 +190,128 @@ SYSTEM_PROMPT = (
 DANGEROUS = ("rm -rf /", "mkfs", "format ", "shutdown", "del /f /s /q c:\\")
 
 
+class ModelError(Exception):
+    def __init__(self, status, detail):
+        super().__init__(f"{status}: {detail}")
+        self.status = status
+        self.detail = detail
+
+
+def enable_windows_colors():
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-11)
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        except Exception:
+            pass
+
+
+def ollama_version() -> tuple:
+    try:
+        v = requests.get(f"{OLLAMA_URL}/api/version", timeout=10).json().get("version", "")
+        nums = re.findall(r"\d+", v)
+        return tuple(int(n) for n in nums[:3]) if nums else (0,)
+    except Exception:
+        return (0,)
+
+
+def model_exists(model: str) -> bool:
+    tags = requests.get(f"{OLLAMA_URL}/api/tags", timeout=15).json()
+    names = [m.get("name", "") for m in tags.get("models", [])]
+    return model in names or model.split(":")[0] in [n.split(":")[0] for n in names]
+
+
+def pull_model(model: str) -> None:
+    print(f"\nСкачиваю модель {model} (это нужно один раз)...")
+    resp = requests.post(
+        f"{OLLAMA_URL}/api/pull",
+        json={"model": model, "stream": True},
+        stream=True,
+        timeout=3600,
+    )
+    if resp.status_code != 200:
+        raise ModelError(resp.status_code, resp.text[:300])
+    for line in resp.iter_lines():
+        if not line:
+            continue
+        data = json.loads(line)
+        if "error" in data:
+            raise ModelError(500, data["error"])
+        total = data.get("total")
+        done = data.get("completed")
+        if total and done:
+            pct = int(done * 100 / total)
+            mb = done // (1024 * 1024)
+            total_mb = total // (1024 * 1024)
+            print(f"\r  {pct}%  ({mb} из {total_mb} МБ)   ", end="", flush=True)
+    print(f"\nМодель {model} готова.")
+
+
+def ensure_model(model: str) -> None:
+    if not model_exists(model):
+        pull_model(model)
+
+
+def chat(messages: list, model: str = None, with_tools: bool = True) -> dict:
+    payload = {
+        "model": model or CHAT_MODEL,
+        "messages": messages,
+        "stream": False,
+        "options": {"num_ctx": 4096},
+    }
+    if with_tools:
+        payload["tools"] = TOOLS
+    resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=600)
+    if resp.status_code != 200:
+        try:
+            detail = resp.json().get("error", "")
+        except Exception:
+            detail = ""
+        raise ModelError(resp.status_code, detail or resp.text[:300])
+    return resp.json()["message"]
+
+
+def probe(model: str) -> bool:
+    try:
+        chat(
+            [{"role": "user", "content": "Say OK"}],
+            model=model,
+            with_tools=True,
+        )
+        return True
+    except ModelError as e:
+        print(f"\033[31mМодель {model} не работает: {e.detail}\033[0m")
+        return False
+
+
+def repair_chat_model() -> bool:
+    global CHAT_MODEL
+    print("\033[33mПробую исправить автоматически: перекачиваю модель...\033[0m")
+    try:
+        pull_model(CHAT_MODEL)
+    except ModelError as e:
+        print(f"\033[31mНе удалось скачать: {e.detail}\033[0m")
+    if probe(CHAT_MODEL):
+        return True
+
+    print(f"\033[33mНе помогло. Пробую модель поменьше: {FALLBACK_MODEL}\033[0m")
+    try:
+        ensure_model(FALLBACK_MODEL)
+    except ModelError as e:
+        print(f"\033[31mНе удалось скачать: {e.detail}\033[0m")
+        return False
+    if probe(FALLBACK_MODEL):
+        CHAT_MODEL = FALLBACK_MODEL
+        print(f"\033[32mТеперь работаю на модели {FALLBACK_MODEL} (она легче и подходит для слабых ПК).\033[0m")
+        return True
+    return False
+
+
 def confirm(text: str) -> bool:
     print(f"\n\033[33m[ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ]\033[0m {text}")
     try:
@@ -224,28 +348,32 @@ def execute(name: str, args: dict) -> str:
     if name == "read_file":
         return read_file(args["path"])
     if name == "look_at_screen":
+        ensure_model(VISION_MODEL)
         path = take_screenshot()
         return ask_vision(path, args["question"], VISION_MODEL, OLLAMA_URL)
     return f"Unknown tool: {name}"
 
 
-def chat(messages: list) -> dict:
-    resp = requests.post(
-        f"{OLLAMA_URL}/api/chat",
-        json={
-            "model": CHAT_MODEL,
-            "messages": messages,
-            "tools": TOOLS,
-            "stream": False,
-            "options": {"num_ctx": 8192},
-        },
-        timeout=600,
+def handle_model_error(e: ModelError) -> bool:
+    if e.status == 404:
+        print(f"\033[33mМодель не скачана, качаю...\033[0m")
+        try:
+            pull_model(CHAT_MODEL)
+            return True
+        except ModelError as err:
+            print(f"\033[31mНе удалось: {err.detail}\033[0m")
+            return False
+    if e.status == 500:
+        return repair_chat_model()
+    print(
+        f"\033[31mОшибка Ollama ({e.status}): {e.detail}\n"
+        f"Проверь версию Ollama и обнови при необходимости: https://ollama.com/download\033[0m"
     )
-    resp.raise_for_status()
-    return resp.json()["message"]
+    return False
 
 
 def main() -> None:
+    enable_windows_colors()
     print("=" * 60)
     print("  Терминальный ИИ-агент  (локальный, бесплатный, через Ollama)")
     print(f"  Модель: {CHAT_MODEL} | Зрение: {VISION_MODEL}")
@@ -253,7 +381,33 @@ def main() -> None:
     print("  Чтобы агент двигал мышь: быстро отведи мышь в угол экрана (аварийная остановка)")
     print("=" * 60)
 
-    if not check_ollama():
+    try:
+        requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
+    except requests.ConnectionError:
+        print("\033[31mOllama не найдена или не запущена.")
+        print("1. Установи с https://ollama.com/download")
+        print("2. Запусти приложение Ollama (или команду: ollama serve)\033[0m")
+        return
+
+    version = ollama_version()
+    print(f"Ollama версии {version}")
+    if version < (0, 3, 0):
+        print(
+            "\033[31mТвоя Ollama слишком старая — она не умеет управлять компьютером (инструменты)."
+            "\nОбнови её: скачай новую версию с https://ollama.com/download и установи сверху,"
+            "\nзатем запусти агента снова.\033[0m"
+        )
+        return
+
+    try:
+        ensure_model(CHAT_MODEL)
+        if not probe(CHAT_MODEL):
+            if not repair_chat_model():
+                print("\033[31mНе получилось запустить модель автоматически.")
+                print(f"Попробуй вручную: ollama pull {CHAT_MODEL}\033[0m")
+                return
+    except ModelError as e:
+        print(f"\033[31mОшибка Ollama ({e.status}): {e.detail}\033[0m")
         return
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -280,11 +434,16 @@ def main() -> None:
             try:
                 message = chat(messages)
             except requests.ConnectionError:
-                print("\033[31mОшибка: Ollama не запущена. Запусти: ollama serve\033[0m")
+                print("\033[31mОшибка: Ollama перестала отвечать. Запусти: ollama serve\033[0m")
                 break
-            except requests.HTTPError as e:
-                print(f"\033[31mОшибка модели: {e}. Проверь: ollama pull {CHAT_MODEL}\033[0m")
-                break
+            except ModelError as e:
+                if not handle_model_error(e):
+                    break
+                try:
+                    message = chat(messages)
+                except ModelError as e2:
+                    print(f"\033[31mОшибка Ollama ({e2.status}): {e2.detail}\033[0m")
+                    break
 
             messages.append(message)
 
@@ -299,27 +458,15 @@ def main() -> None:
                 fn = call["function"]
                 name = fn["name"]
                 args = fn.get("arguments") or {}
-                print(f"\033[35m→ {name}({', '.join(f'{k}={v}' for k, v in list(args.items())[:2])})\033[0m")
+                preview = ", ".join(f"{k}={v}" for k, v in list(args.items())[:2])
+                print(f"\033[35m→ {name}({preview})\033[0m")
                 try:
                     result = execute(name, args)
-                except Exception as e:
-                    result = f"Tool error: {e}"
+                except Exception as err:
+                    result = f"Tool error: {err}"
                 messages.append({"role": "tool", "content": str(result), "name": name})
         else:
             print("\033[33mДостигнут лимит шагов на одно сообщение.\033[0m")
-
-
-def check_ollama() -> bool:
-    try:
-        requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
-        return True
-    except requests.ConnectionError:
-        print("\033[31mOllama не найдена или не запущена.")
-        print("1. Установи с https://ollama.com/download")
-        print(f"2. Скачай модель: ollama pull {CHAT_MODEL}")
-        print(f"3. Скачай модель зрения: ollama pull {VISION_MODEL}")
-        print("4. Запусти: ollama serve\033[0m")
-        return False
 
 
 if __name__ == "__main__":
