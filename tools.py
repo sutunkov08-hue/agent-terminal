@@ -2,12 +2,12 @@ import base64
 import os
 import platform
 import subprocess
-import sys
 import tempfile
 import time
 
 import pyautogui
 import pyperclip
+import requests
 
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.1
@@ -72,7 +72,8 @@ def mouse_click(x: int = None, y: int = None, button: str = "left", clicks: int 
     if x is not None and y is not None:
         pyautogui.moveTo(int(x), int(y), duration=0.2)
     pyautogui.click(button=button, clicks=int(clicks))
-    return f"Clicked {button} at ({pyautogui.position().x}, {pyautogui.position().y})"
+    pos = pyautogui.position()
+    return f"Clicked {button} at ({pos.x}, {pos.y})"
 
 
 def scroll(amount: int) -> str:
@@ -107,11 +108,12 @@ def read_file(path: str) -> str:
         return f.read()[:8000]
 
 
-def ask_vision(image_path: str, question: str, model: str, ollama_url: str) -> str:
-    import requests
-
+def ask_vision(image_path: str, question: str, model: str, ollama_url: str, num_gpu=None) -> str:
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
+    options = {"num_ctx": 2048}
+    if num_gpu is not None:
+        options["num_gpu"] = num_gpu
     resp = requests.post(
         f"{ollama_url}/api/chat",
         json={
@@ -124,8 +126,9 @@ def ask_vision(image_path: str, question: str, model: str, ollama_url: str) -> s
                 }
             ],
             "stream": False,
+            "options": options,
         },
-        timeout=300,
+        timeout=600,
     )
     resp.raise_for_status()
     return resp.json()["message"]["content"]

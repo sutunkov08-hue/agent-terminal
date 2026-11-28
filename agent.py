@@ -26,6 +26,8 @@ VISION_MODEL = os.environ.get("AGENT_VISION_MODEL", "llava:7b")
 FALLBACK_MODEL = "qwen2.5:3b"
 CONFIRM_COMMANDS = "--yes" not in sys.argv
 
+NUM_GPU = None
+
 TOOLS = [
     {
         "type": "function",
@@ -189,6 +191,18 @@ SYSTEM_PROMPT = (
 
 DANGEROUS = ("rm -rf /", "mkfs", "format ", "shutdown", "del /f /s /q c:\\")
 
+GPU_ERROR_WORDS = (
+    "vulkan",
+    "cuda",
+    "rocm",
+    "metal",
+    "gpu",
+    "vram",
+    "allocate",
+    "allocation",
+    "buffer",
+)
+
 
 class ModelError(Exception):
     def __init__(self, status, detail):
@@ -223,7 +237,10 @@ def ollama_version() -> tuple:
 def model_exists(model: str) -> bool:
     tags = requests.get(f"{OLLAMA_URL}/api/tags", timeout=15).json()
     names = [m.get("name", "") for m in tags.get("models", [])]
-    return model in names or model.split(":")[0] in [n.split(":")[0] for n in names]
+    if model in names:
+        return True
+    base = model.split(":")[0]
+    return ":" not in model and base in [n.split(":")[0] for n in names]
 
 
 def pull_model(model: str) -> None:
@@ -258,11 +275,14 @@ def ensure_model(model: str) -> None:
 
 
 def chat(messages: list, model: str = None, with_tools: bool = True) -> dict:
+    options = {"num_ctx": 4096}
+    if NUM_GPU is not None:
+        options["num_gpu"] = NUM_GPU
     payload = {
         "model": model or CHAT_MODEL,
         "messages": messages,
         "stream": False,
-        "options": {"num_ctx": 4096},
+        "options": options,
     }
     if with_tools:
         payload["tools"] = TOOLS
@@ -276,39 +296,67 @@ def chat(messages: list, model: str = None, with_tools: bool = True) -> dict:
     return resp.json()["message"]
 
 
-def probe(model: str) -> bool:
+def probe(model: str):
     try:
-        chat(
-            [{"role": "user", "content": "Say OK"}],
-            model=model,
-            with_tools=True,
-        )
-        return True
+        chat([{"role": "user", "content": "Say OK"}], model=model, with_tools=True)
+        return True, ""
     except ModelError as e:
-        print(f"\033[31mМодель {model} не работает: {e.detail}\033[0m")
-        return False
+        return False, e.detail
 
 
-def repair_chat_model() -> bool:
-    global CHAT_MODEL
-    print("\033[33mПробую исправить автоматически: перекачиваю модель...\033[0m")
+def looks_like_gpu_error(detail: str) -> bool:
+    low = detail.lower()
+    return any(w in low for w in GPU_ERROR_WORDS)
+
+
+def repair_chat_model(last_detail: str = "") -> bool:
+    global NUM_GPU, CHAT_MODEL
+
+    if NUM_GPU != 0 and last_detail and looks_like_gpu_error(last_detail):
+        print("\033[33mПроблема с видеокартой. Переключаюсь на процессор (работает медленнее, но надёжно)...\033[0m")
+        NUM_GPU = 0
+        ok, detail = probe(CHAT_MODEL)
+        if ok:
+            print("\033[32mГотово! Модель работает на процессоре.\033[0m")
+            return True
+        last_detail = detail
+
+    print("\033[33mПерекачиваю модель заново...\033[0m")
     try:
         pull_model(CHAT_MODEL)
     except ModelError as e:
         print(f"\033[31mНе удалось скачать: {e.detail}\033[0m")
-    if probe(CHAT_MODEL):
-        return True
 
-    print(f"\033[33mНе помогло. Пробую модель поменьше: {FALLBACK_MODEL}\033[0m")
+    ok, detail = probe(CHAT_MODEL)
+    if ok:
+        return True
+    if NUM_GPU != 0 and looks_like_gpu_error(detail):
+        NUM_GPU = 0
+        print("\033[33mПереключаюсь на процессор...\033[0m")
+        ok, detail = probe(CHAT_MODEL)
+        if ok:
+            print("\033[32mГотово! Модель работает на процессоре.\033[0m")
+            return True
+
+    print(f"\033[33mПробую модель поменьше: {FALLBACK_MODEL}\033[0m")
     try:
         ensure_model(FALLBACK_MODEL)
     except ModelError as e:
         print(f"\033[31mНе удалось скачать: {e.detail}\033[0m")
         return False
-    if probe(FALLBACK_MODEL):
+    ok, detail = probe(FALLBACK_MODEL)
+    if ok:
         CHAT_MODEL = FALLBACK_MODEL
-        print(f"\033[32mТеперь работаю на модели {FALLBACK_MODEL} (она легче и подходит для слабых ПК).\033[0m")
+        print(f"\033[32mТеперь работаю на модели {FALLBACK_MODEL} (она легче).\033[0m")
         return True
+    if NUM_GPU != 0 and looks_like_gpu_error(detail):
+        NUM_GPU = 0
+        print("\033[33mПереключаюсь на процессор...\033[0m")
+        ok, _ = probe(FALLBACK_MODEL)
+        if ok:
+            CHAT_MODEL = FALLBACK_MODEL
+            print(f"\033[32mРаботаю на модели {FALLBACK_MODEL} на процессоре.\033[0m")
+            return True
     return False
 
 
@@ -350,13 +398,13 @@ def execute(name: str, args: dict) -> str:
     if name == "look_at_screen":
         ensure_model(VISION_MODEL)
         path = take_screenshot()
-        return ask_vision(path, args["question"], VISION_MODEL, OLLAMA_URL)
+        return ask_vision(path, args["question"], VISION_MODEL, OLLAMA_URL, num_gpu=NUM_GPU)
     return f"Unknown tool: {name}"
 
 
 def handle_model_error(e: ModelError) -> bool:
-    if e.status == 404:
-        print(f"\033[33mМодель не скачана, качаю...\033[0m")
+    if e.status == 404 or "not found" in e.detail.lower():
+        print("\033[33mМодель не скачана, качаю...\033[0m")
         try:
             pull_model(CHAT_MODEL)
             return True
@@ -364,7 +412,7 @@ def handle_model_error(e: ModelError) -> bool:
             print(f"\033[31mНе удалось: {err.detail}\033[0m")
             return False
     if e.status == 500:
-        return repair_chat_model()
+        return repair_chat_model(e.detail)
     print(
         f"\033[31mОшибка Ollama ({e.status}): {e.detail}\n"
         f"Проверь версию Ollama и обнови при необходимости: https://ollama.com/download\033[0m"
@@ -401,14 +449,17 @@ def main() -> None:
 
     try:
         ensure_model(CHAT_MODEL)
-        if not probe(CHAT_MODEL):
-            if not repair_chat_model():
-                print("\033[31mНе получилось запустить модель автоматически.")
-                print(f"Попробуй вручную: ollama pull {CHAT_MODEL}\033[0m")
-                return
     except ModelError as e:
         print(f"\033[31mОшибка Ollama ({e.status}): {e.detail}\033[0m")
         return
+
+    ok, detail = probe(CHAT_MODEL)
+    if not ok:
+        print(f"\033[31mМодель {CHAT_MODEL} не работает: {detail}\033[0m")
+        if not repair_chat_model(detail):
+            print("\033[31mНе получилось запустить модель автоматически.")
+            print("Напиши мне (в чат, где получил агента) текст ошибки выше — починю.\033[0m")
+            return
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
