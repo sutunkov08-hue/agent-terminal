@@ -19,7 +19,7 @@ fi
 
 echo "[2/4] Проверяю модели (при первом запуске скачаются сами)..."
 ollama list | grep -q "qwen2.5:7b" || ollama pull qwen2.5:7b
-ollama list | grep -q "llava:7b" || ollama pull llava:7b
+ollama list | grep -q "qwen2.5vl:3b" || ollama pull qwen2.5vl:3b
 
 echo "[3/4] Проверяю зависимости..."
 RUN_PY="python3"

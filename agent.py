@@ -2,9 +2,11 @@ import json
 import os
 import re
 import sys
+import time
 
 import requests
 
+import ui
 from tools import (
     ask_vision,
     list_dir,
@@ -22,7 +24,8 @@ from tools import (
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 CHAT_MODEL = os.environ.get("AGENT_MODEL", "qwen2.5:7b")
-VISION_MODEL = os.environ.get("AGENT_VISION_MODEL", "llava:7b")
+VISION_MODEL = os.environ.get("AGENT_VISION_MODEL", "qwen2.5vl:3b")
+VISION_FALLBACK = "llava:7b"
 FALLBACK_MODEL = "qwen2.5:3b"
 CONFIRM_COMMANDS = "--yes" not in sys.argv
 
@@ -65,7 +68,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "type_text",
-            "description": "Type text into the currently focused window as if the user typed it on the keyboard",
+            "description": "Type text into the currently FOCUSED window. Make sure the right window is focused first (click on it with mouse_click)",
             "parameters": {
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
@@ -104,7 +107,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "mouse_click",
-            "description": "Click the mouse, optionally at coordinates. Buttons: left, right, middle. Use clicks=2 for double click",
+            "description": "Click the mouse, optionally at coordinates. Buttons: left, right, middle. Use clicks=2 for double click. Clicking also FOCUSES the window under the cursor",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -131,8 +134,19 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "wait_seconds",
+            "description": "Wait/pause N seconds. ALWAYS use after open_app to let the program load before interacting with it",
+            "parameters": {
+                "type": "object",
+                "properties": {"seconds": {"type": "integer", "description": "How long to wait, 1-10"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "look_at_screen",
-            "description": "Take a screenshot of the current screen and describe/analyze what is visible. Use this whenever the user asks what is on the screen or before clicking something",
+            "description": "Take a screenshot of the current screen and describe/analyze what is visible. Returns element positions in pixel coordinates. Use this whenever you need to see the screen or find where to click",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -182,10 +196,16 @@ SYSTEM_PROMPT = (
     "You are a computer-control assistant running in the user's terminal. "
     "You control the user's real computer: you can open apps and websites, run commands, "
     "type, press keys, move the mouse, click, scroll, take screenshots and see the screen, "
-    "and read files. The user speaks Russian - always answer in Russian unless asked otherwise. "
-    "Before clicking or typing into the GUI, look_at_screen first to find the right coordinates. "
-    "Do one small step at a time and check the result before continuing. "
-    "Never do destructive things (deleting files, formatting, shutting down) unless the user "
+    "and read files. The user speaks Russian - always answer in Russian unless asked otherwise.\n"
+    "WORKFLOW RULES:\n"
+    "1. Keyboard and mouse input goes to the FOCUSED window. Before typing or pressing keys, "
+    "first click on the target window with mouse_click to focus it.\n"
+    "2. After open_app always call wait_seconds (2-3) before interacting with the new window.\n"
+    "3. Before clicking anything, call look_at_screen to see the current state and get pixel "
+    "coordinates of elements. Coordinates in look_at_screen results are real screen pixels.\n"
+    "4. After your actions, call look_at_screen again to verify the result before telling the user it worked.\n"
+    "5. Do one small step at a time.\n"
+    "6. Never do destructive things (deleting files, formatting, shutting down) unless the user "
     "explicitly asked for exactly that."
 )
 
@@ -211,18 +231,11 @@ class ModelError(Exception):
         self.detail = detail
 
 
-def enable_windows_colors():
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.GetStdHandle(-11)
-            mode = ctypes.c_uint32()
-            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
-        except Exception:
-            pass
+def _to_int(value, default=0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def ollama_version() -> tuple:
@@ -244,7 +257,7 @@ def model_exists(model: str) -> bool:
 
 
 def pull_model(model: str) -> None:
-    print(f"\nСкачиваю модель {model} (это нужно один раз)...")
+    ui.info(f"скачиваю модель {model}, это нужно один раз...")
     resp = requests.post(
         f"{OLLAMA_URL}/api/pull",
         json={"model": model, "stream": True},
@@ -266,7 +279,8 @@ def pull_model(model: str) -> None:
             mb = done // (1024 * 1024)
             total_mb = total // (1024 * 1024)
             print(f"\r  {pct}%  ({mb} из {total_mb} МБ)   ", end="", flush=True)
-    print(f"\nМодель {model} готова.")
+    print()
+    ui.success(f"модель {model} готова")
 
 
 def ensure_model(model: str) -> None:
@@ -313,55 +327,55 @@ def repair_chat_model(last_detail: str = "") -> bool:
     global NUM_GPU, CHAT_MODEL
 
     if NUM_GPU != 0 and last_detail and looks_like_gpu_error(last_detail):
-        print("\033[33mПроблема с видеокартой. Переключаюсь на процессор (работает медленнее, но надёжно)...\033[0m")
+        ui.warn("Проблема с видеокартой. Переключаюсь на процессор (медленнее, но надёжно)...")
         NUM_GPU = 0
         ok, detail = probe(CHAT_MODEL)
         if ok:
-            print("\033[32mГотово! Модель работает на процессоре.\033[0m")
+            ui.success("Модель работает на процессоре")
             return True
         last_detail = detail
 
-    print("\033[33mПерекачиваю модель заново...\033[0m")
+    ui.warn("Перекачиваю модель заново...")
     try:
         pull_model(CHAT_MODEL)
     except ModelError as e:
-        print(f"\033[31mНе удалось скачать: {e.detail}\033[0m")
+        ui.error(f"не удалось скачать: {e.detail}")
 
     ok, detail = probe(CHAT_MODEL)
     if ok:
         return True
     if NUM_GPU != 0 and looks_like_gpu_error(detail):
         NUM_GPU = 0
-        print("\033[33mПереключаюсь на процессор...\033[0m")
+        ui.warn("Переключаюсь на процессор...")
         ok, detail = probe(CHAT_MODEL)
         if ok:
-            print("\033[32mГотово! Модель работает на процессоре.\033[0m")
+            ui.success("Модель работает на процессоре")
             return True
 
-    print(f"\033[33mПробую модель поменьше: {FALLBACK_MODEL}\033[0m")
+    ui.warn(f"Пробую модель поменьше: {FALLBACK_MODEL}")
     try:
         ensure_model(FALLBACK_MODEL)
     except ModelError as e:
-        print(f"\033[31mНе удалось скачать: {e.detail}\033[0m")
+        ui.error(f"не удалось скачать: {e.detail}")
         return False
     ok, detail = probe(FALLBACK_MODEL)
     if ok:
         CHAT_MODEL = FALLBACK_MODEL
-        print(f"\033[32mТеперь работаю на модели {FALLBACK_MODEL} (она легче).\033[0m")
+        ui.success(f"Работаю на модели {FALLBACK_MODEL} (она легче)")
         return True
     if NUM_GPU != 0 and looks_like_gpu_error(detail):
         NUM_GPU = 0
-        print("\033[33mПереключаюсь на процессор...\033[0m")
+        ui.warn("Переключаюсь на процессор...")
         ok, _ = probe(FALLBACK_MODEL)
         if ok:
             CHAT_MODEL = FALLBACK_MODEL
-            print(f"\033[32mРаботаю на модели {FALLBACK_MODEL} на процессоре.\033[0m")
+            ui.success(f"Работаю на модели {FALLBACK_MODEL} на процессоре")
             return True
     return False
 
 
 def confirm(text: str) -> bool:
-    print(f"\n\033[33m[ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ]\033[0m {text}")
+    print(f"\n{ui.YELLOW}[ТРЕБУЕТСЯ ПОДТВЕРЖДЕНИЕ]{ui.RESET} {text}")
     try:
         answer = input("Выполнить? [y/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
@@ -378,17 +392,26 @@ def execute(name: str, args: dict) -> str:
             return "BLOCKED: this command is too dangerous and will not be executed."
         if CONFIRM_COMMANDS and not confirm(cmd):
             return "User declined this command. Ask what to do instead."
-        return run_command(cmd, int(args.get("timeout", 30)))
+        return run_command(cmd, _to_int(args.get("timeout"), 30))
     if name == "type_text":
-        return type_text(args["text"])
+        return type_text(str(args["text"]))
     if name == "press_keys":
-        return press_keys(args["keys"])
+        return press_keys(str(args["keys"]))
     if name == "mouse_move":
-        return mouse_move(args["x"], args["y"])
+        return mouse_move(_to_int(args["x"]), _to_int(args["y"]))
     if name == "mouse_click":
-        return mouse_click(args.get("x"), args.get("y"), args.get("button", "left"), args.get("clicks", 1))
+        return mouse_click(
+            _to_int(args.get("x")) if args.get("x") is not None else None,
+            _to_int(args.get("y")) if args.get("y") is not None else None,
+            args.get("button", "left"),
+            _to_int(args.get("clicks"), 1),
+        )
     if name == "scroll":
-        return scroll(args["amount"])
+        return scroll(_to_int(args["amount"]))
+    if name == "wait_seconds":
+        seconds = min(max(_to_int(args.get("seconds"), 2), 1), 10)
+        time.sleep(seconds)
+        return f"Waited {seconds}s"
     if name == "screen_size":
         return screen_size()
     if name == "list_dir":
@@ -396,104 +419,116 @@ def execute(name: str, args: dict) -> str:
     if name == "read_file":
         return read_file(args["path"])
     if name == "look_at_screen":
-        ensure_model(VISION_MODEL)
-        path = take_screenshot()
-        return ask_vision(path, args["question"], VISION_MODEL, OLLAMA_URL, num_gpu=NUM_GPU)
+        return look_at_screen(args["question"])
     return f"Unknown tool: {name}"
+
+
+def look_at_screen(question: str) -> str:
+    global VISION_MODEL
+    ensure_model(VISION_MODEL)
+    path = take_screenshot()
+    question = (
+        f"{question}\n"
+        "Report exact pixel coordinates (x, y) of any element positions you mention. "
+        "The screenshot is the full screen at native resolution."
+    )
+    try:
+        return ask_vision(path, question, VISION_MODEL, OLLAMA_URL, num_gpu=NUM_GPU)
+    except Exception:
+        ui.warn(f"Модель зрения {VISION_MODEL} не сработала, пробую {VISION_FALLBACK}...")
+        ensure_model(VISION_FALLBACK)
+        result = ask_vision(path, question, VISION_FALLBACK, OLLAMA_URL, num_gpu=NUM_GPU)
+        VISION_MODEL = VISION_FALLBACK
+        return result
 
 
 def handle_model_error(e: ModelError) -> bool:
     if e.status == 404 or "not found" in e.detail.lower():
-        print("\033[33mМодель не скачана, качаю...\033[0m")
+        ui.warn("Модель не скачана, качаю...")
         try:
             pull_model(CHAT_MODEL)
             return True
         except ModelError as err:
-            print(f"\033[31mНе удалось: {err.detail}\033[0m")
+            ui.error(f"не удалось: {err.detail}")
             return False
     if e.status == 500:
         return repair_chat_model(e.detail)
-    print(
-        f"\033[31mОшибка Ollama ({e.status}): {e.detail}\n"
-        f"Проверь версию Ollama и обнови при необходимости: https://ollama.com/download\033[0m"
-    )
+    ui.error(f"Ошибка Ollama ({e.status}): {e.detail}")
+    ui.info("проверь версию Ollama: https://ollama.com/download")
     return False
 
 
 def main() -> None:
-    enable_windows_colors()
-    print("=" * 60)
-    print("  Терминальный ИИ-агент  (локальный, бесплатный, через Ollama)")
-    print(f"  Модель: {CHAT_MODEL} | Зрение: {VISION_MODEL}")
-    print("  Команды: exit / выход — выйти, reset — очистить диалог")
-    print("  Чтобы агент двигал мышь: быстро отведи мышь в угол экрана (аварийная остановка)")
-    print("=" * 60)
+    print()
+    ui.banner(CHAT_MODEL, VISION_MODEL)
 
     try:
         requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
     except requests.ConnectionError:
-        print("\033[31mOllama не найдена или не запущена.")
-        print("1. Установи с https://ollama.com/download")
-        print("2. Запусти приложение Ollama (или команду: ollama serve)\033[0m")
+        ui.error("Ollama не найдена или не запущена")
+        ui.info("1. Установи с https://ollama.com/download")
+        ui.info("2. Запусти приложение Ollama (или команду: ollama serve)")
         return
 
     version = ollama_version()
-    print(f"Ollama версии {version}")
+    ui.info(f"Ollama версии {'.'.join(map(str, version))}")
     if version < (0, 3, 0):
-        print(
-            "\033[31mТвоя Ollama слишком старая — она не умеет управлять компьютером (инструменты)."
-            "\nОбнови её: скачай новую версию с https://ollama.com/download и установи сверху,"
-            "\nзатем запусти агента снова.\033[0m"
-        )
+        ui.error("Твоя Ollama слишком старая — она не умеет управлять компьютером.")
+        ui.info("Обнови её с https://ollama.com/download и запусти агента снова.")
         return
 
     try:
         ensure_model(CHAT_MODEL)
     except ModelError as e:
-        print(f"\033[31mОшибка Ollama ({e.status}): {e.detail}\033[0m")
+        ui.error(f"Ошибка Ollama ({e.status}): {e.detail}")
         return
 
-    ok, detail = probe(CHAT_MODEL)
+    with ui.Spinner("Проверяю модель"):
+        ok, detail = probe(CHAT_MODEL)
     if not ok:
-        print(f"\033[31mМодель {CHAT_MODEL} не работает: {detail}\033[0m")
+        ui.error(f"Модель {CHAT_MODEL} не работает: {detail}")
         if not repair_chat_model(detail):
-            print("\033[31mНе получилось запустить модель автоматически.")
-            print("Напиши мне (в чат, где получил агента) текст ошибки выше — починю.\033[0m")
+            ui.error("Не получилось запустить модель автоматически.")
+            ui.info("Пришли мне текст ошибки выше — починю.")
             return
+
+    ui.success("Агент готов. Напиши, что сделать — например: «открой YouTube и включи первое видео»")
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     while True:
         try:
-            user_input = input("\n\033[36mТы >\033[0m ").strip()
+            user_input = ui.user_prompt()
         except (KeyboardInterrupt, EOFError):
-            print("\nПока!")
+            print(f"\n{DIM}Пока!{RESET}")
             break
         if not user_input:
             continue
         if user_input.lower() in ("exit", "quit", "выход"):
-            print("Пока!")
+            print(f"{DIM}Пока!{RESET}")
             break
         if user_input.lower() == "reset":
             messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-            print("Диалог очищен.")
+            ui.success("Диалог очищен")
             continue
 
         messages.append({"role": "user", "content": user_input})
 
         for _ in range(15):
             try:
-                message = chat(messages)
+                with ui.Spinner("Думаю"):
+                    message = chat(messages)
             except requests.ConnectionError:
-                print("\033[31mОшибка: Ollama перестала отвечать. Запусти: ollama serve\033[0m")
+                ui.error("Ollama перестала отвечать. Запусти: ollama serve")
                 break
             except ModelError as e:
                 if not handle_model_error(e):
                     break
                 try:
-                    message = chat(messages)
+                    with ui.Spinner("Пробую снова"):
+                        message = chat(messages)
                 except ModelError as e2:
-                    print(f"\033[31mОшибка Ollama ({e2.status}): {e2.detail}\033[0m")
+                    ui.error(f"Ошибка Ollama ({e2.status}): {e2.detail}")
                     break
 
             messages.append(message)
@@ -502,22 +537,26 @@ def main() -> None:
             if not tool_calls:
                 content = message.get("content", "").strip()
                 if content:
-                    print(f"\n\033[32mАгент >\033[0m {content}")
+                    ui.agent_text(content)
                 break
 
             for call in tool_calls:
                 fn = call["function"]
                 name = fn["name"]
                 args = fn.get("arguments") or {}
-                preview = ", ".join(f"{k}={v}" for k, v in list(args.items())[:2])
-                print(f"\033[35m→ {name}({preview})\033[0m")
+                preview = ", ".join(f"{k}={v}" for k, v in list(args.items())[:3])
+                ui.tool_call(name, preview)
                 try:
-                    result = execute(name, args)
+                    with ui.Spinner(f"Выполняю {name}"):
+                        result = execute(name, args)
+                except KeyboardInterrupt:
+                    result = "Interrupted by user"
                 except Exception as err:
                     result = f"Tool error: {err}"
+                ui.tool_result(result)
                 messages.append({"role": "tool", "content": str(result), "name": name})
         else:
-            print("\033[33mДостигнут лимит шагов на одно сообщение.\033[0m")
+            ui.warn("Достигнут лимит шагов на одно сообщение.")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import pyautogui
 import pyperclip
 import requests
 
-pyautogui.FAILSAFE = True
+pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.1
 
 SYSTEM = platform.system()
