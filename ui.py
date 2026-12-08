@@ -1,4 +1,5 @@
 import itertools
+import os
 import shutil
 import sys
 import threading
@@ -15,7 +16,7 @@ MAGENTA = "\033[35m"
 
 
 def _enable_windows_colors():
-    if os_name_check():
+    if os.name == "nt":
         try:
             import ctypes
 
