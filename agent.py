@@ -9,7 +9,9 @@ import requests
 import ui
 from tools import (
     ask_vision,
+    focus_window,
     list_dir,
+    list_windows,
     mouse_click,
     mouse_move,
     open_app,
@@ -20,7 +22,13 @@ from tools import (
     scroll,
     take_screenshot,
     type_text,
+    window_action,
 )
+
+try:
+    import readline
+except ImportError:
+    pass
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 CHAT_MODEL = os.environ.get("AGENT_MODEL", "qwen2.5:7b")
@@ -162,6 +170,49 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "list_windows",
+            "description": "List all currently open application windows with titles and process IDs. Use this to find an already-open app instead of opening a new one",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "focus_window",
+            "description": "Bring an already-open application window to the front and focus it by part of its title. PREFER THIS over open_app when the app is already open",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Part of the window title, e.g. 'YouTube - Google Chrome' or 'Notepad'",
+                    }
+                },
+                "required": ["title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "window_action",
+            "description": "Minimize, maximize or close an already-open window by part of its title",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Part of the window title"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["minimize", "maximize", "close"],
+                    },
+                },
+                "required": ["title", "action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "screen_size",
             "description": "Get screen resolution in pixels",
             "parameters": {"type": "object", "properties": {}},
@@ -199,13 +250,16 @@ SYSTEM_PROMPT = (
     "and read files. The user speaks Russian - always answer in Russian unless asked otherwise.\n"
     "WORKFLOW RULES:\n"
     "1. Keyboard and mouse input goes to the FOCUSED window. Before typing or pressing keys, "
-    "first click on the target window with mouse_click to focus it.\n"
-    "2. After open_app always call wait_seconds (2-3) before interacting with the new window.\n"
-    "3. Before clicking anything, call look_at_screen to see the current state and get pixel "
+    "first focus the target window: use focus_window (or mouse_click on it), then verify with "
+    "look_at_screen that the right window is active.\n"
+    "2. If the app the user mentions is already open, do NOT open it again: use list_windows to "
+    "find it and focus_window to switch to it. Only use open_app when the app is really closed.\n"
+    "3. After open_app always call wait_seconds (2-3) before interacting with the new window.\n"
+    "4. Before clicking anything, call look_at_screen to see the current state and get pixel "
     "coordinates of elements. Coordinates in look_at_screen results are real screen pixels.\n"
-    "4. After your actions, call look_at_screen again to verify the result before telling the user it worked.\n"
-    "5. Do one small step at a time.\n"
-    "6. Never do destructive things (deleting files, formatting, shutting down) unless the user "
+    "5. After your actions, call look_at_screen again to verify the result before telling the user it worked.\n"
+    "6. Do one small step at a time.\n"
+    "7. Never do destructive things (deleting files, formatting, shutting down) unless the user "
     "explicitly asked for exactly that."
 )
 
@@ -414,6 +468,12 @@ def execute(name: str, args: dict) -> str:
         return f"Waited {seconds}s"
     if name == "screen_size":
         return screen_size()
+    if name == "list_windows":
+        return list_windows()
+    if name == "focus_window":
+        return focus_window(str(args["title"]))
+    if name == "window_action":
+        return window_action(str(args["title"]), str(args.get("action", "focus")))
     if name == "list_dir":
         return list_dir(args.get("path", "."))
     if name == "read_file":
@@ -493,6 +553,7 @@ def main() -> None:
             return
 
     ui.success("Агент готов. Напиши, что сделать — например: «открой YouTube и включи первое видео»")
+    ui.info("↑/↓ история ввода   \\ в конце строки — перенос   help — команды")
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
@@ -510,6 +571,19 @@ def main() -> None:
         if user_input.lower() == "reset":
             messages = [{"role": "system", "content": SYSTEM_PROMPT}]
             ui.success("Диалог очищен")
+            continue
+        if user_input.lower() in ("help", "помощь"):
+            print(f"""  {DIM}Команды:{RESET}
+  {DIM}  exit / выход — завершить агента{RESET}
+  {DIM}  reset — очистить историю диалога (модель забудет переписку){RESET}
+  {DIM}  help — показать эту справку{RESET}
+  {DIM}  \\ в конце строки — многострочный ввод{RESET}
+  {DIM}  ↑/↓ — история введённых сообщений{RESET}
+  {DIM}  Ctrl+C — прервать текущее действие агента{RESET}
+  {DIM}Что агент умеет:{RESET}
+  {DIM}  управлять окнами (список, фокус, свернуть/развернуть/закрыть),{RESET}
+  {DIM}  мышью и клавиатурой, видеть экран со скриншота,{RESET}
+  {DIM}  открывать сайты и программы, запускать команды терминала{RESET}""")
             continue
 
         messages.append({"role": "user", "content": user_input})

@@ -1,6 +1,7 @@
 import base64
 import os
 import platform
+import shutil
 import subprocess
 import tempfile
 import time
@@ -91,6 +92,73 @@ def take_screenshot() -> str:
 def screen_size() -> str:
     w, h = pyautogui.size()
     return f"{w}x{h}"
+
+
+def list_windows() -> str:
+    if SYSTEM == "Windows":
+        return run_command(
+            'powershell -NoProfile -Command "Get-Process | Where-Object {$_.MainWindowTitle} '
+            '| Sort-Object ProcessName | Select-Object Id,ProcessName,MainWindowTitle '
+            '| Format-Table -AutoSize | Out-String -Width 220"',
+            30,
+        )
+    if SYSTEM == "Darwin":
+        return run_command(
+            'osascript -e \'tell application "System Events" to get name of (processes where background only is false)\'',
+            30,
+        )
+    if shutil.which("wmctrl"):
+        return run_command("wmctrl -l", 15)
+    return "Need wmctrl to list windows: sudo apt install wmctrl xdotool"
+
+
+def focus_window(title: str) -> str:
+    title = title.strip()
+    if not title:
+        return "Empty window title"
+    if SYSTEM == "Windows":
+        esc = title.replace("'", "''").replace("*", "")
+        script = (
+            "$p = Get-Process | Where-Object { $_.MainWindowTitle -like '*" + esc + "*' } | Select-Object -First 1; "
+            "if (-not $p) { Write-Output 'NOTFOUND' } "
+            "else { $ws = New-Object -ComObject WScript.Shell; "
+            "if ($ws.AppActivate($p.Id)) { Write-Output ('FOCUSED: ' + $p.MainWindowTitle) } "
+            "else { Write-Output 'FAILED' } }"
+        )
+        return run_command(f'powershell -NoProfile -Command "{script}"', 30)
+    if SYSTEM == "Darwin":
+        return run_command(f'osascript -e \'tell application "{title}" to activate\'', 15)
+    if shutil.which("wmctrl"):
+        return run_command(f"wmctrl -a '{title}'", 15)
+    return "Need wmctrl to focus windows: sudo apt install wmctrl xdotool"
+
+
+def window_action(title: str, action: str) -> str:
+    action = action.lower()
+    if action == "focus":
+        return focus_window(title)
+    if SYSTEM == "Darwin" and action == "close":
+        return run_command(f'osascript -e \'tell application "{title}" to quit\'', 15)
+    focus_result = focus_window(title)
+    if "notfound" in focus_result.lower():
+        return f"Window not found: {title}"
+    time.sleep(0.4)
+    if action == "close":
+        if SYSTEM == "Windows":
+            pyautogui.hotkey("alt", "f4")
+            return f"Closed window: {title}"
+        if shutil.which("xdotool"):
+            return run_command("xdotool key alt+F4", 10)
+        return "Need xdotool on linux"
+    if action == "minimize":
+        pyautogui.hotkey("win", "down")
+        time.sleep(0.2)
+        pyautogui.hotkey("win", "down")
+        return f"Minimized: {title}"
+    if action == "maximize":
+        pyautogui.hotkey("win", "up")
+        return f"Maximized: {title}"
+    return f"Unknown action: {action}"
 
 
 def list_dir(path: str = ".") -> str:

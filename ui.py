@@ -43,10 +43,21 @@ def banner(chat_model: str, vision_model: str) -> None:
 
 
 def user_prompt() -> str:
-    try:
-        return input(f"\n{BOLD}{CYAN}❯{RESET} ").strip()
-    except (KeyboardInterrupt, EOFError):
-        raise
+    lines = []
+    while True:
+        try:
+            if not lines:
+                line = input(f"\n{BOLD}{CYAN}❯{RESET} ")
+            else:
+                line = input(f"{CYAN}…{RESET} ")
+        except (KeyboardInterrupt, EOFError):
+            raise
+        if line.rstrip().endswith("\\"):
+            lines.append(line.rstrip()[:-1])
+            continue
+        lines.append(line)
+        break
+    return "\n".join(lines).strip()
 
 
 def agent_text(text: str) -> None:
