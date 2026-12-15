@@ -1,6 +1,0 @@
-requests
-pyautogui
-pyperclip
-Pillow
-pyreadline3
-pywebview>=4.0
