@@ -72,6 +72,10 @@ if isinstance(_CFG.get("num_gpu"), int):
 if _CFG.get("chat_model"):
     CHAT_MODEL = _CFG["chat_model"]
 TUNED = bool(_CFG.get("tuned"))
+# На слабых ПК (без видеокарты) сразу берём компактную модель зрения,
+# чтобы она влезала в память рядом с чат-моделью
+if NUM_GPU == 0 and VISION_MODEL == "qwen2.5vl:3b":
+    VISION_MODEL = "moondream"
 
 TOOLS = [
     {
@@ -578,21 +582,38 @@ def confirm(text: str) -> bool:
 
 
 def execute(name: str, args: dict) -> str:
+    args = args or {}
+    def need(label):
+        return f"ERROR: не указано '{label}'. Повтори вызов инструмента {name} и обязательно заполни этот параметр."
     if name == "open_app":
-        return open_app(args["target"])
+        target = args.get("target") or args.get("app") or args.get("name") or args.get("url") or args.get("program")
+        if not target:
+            return need("target")
+        return open_app(str(target))
     if name == "run_command":
-        cmd = args["command"]
+        cmd = args.get("command") or args.get("cmd") or ""
+        if not cmd:
+            return need("command")
         if any(d in cmd.lower() for d in DANGEROUS):
             return "BLOCKED: this command is too dangerous and will not be executed."
         if CONFIRM_COMMANDS and not confirm(cmd):
             return "User declined this command. Ask what to do instead."
         return run_command(cmd, _to_int(args.get("timeout"), 30))
     if name == "type_text":
-        return type_text(str(args["text"]))
+        text = args.get("text") or args.get("content") or ""
+        if not text:
+            return need("text")
+        return type_text(str(text))
     if name == "press_keys":
-        return press_keys(str(args["keys"]))
+        keys = args.get("keys") or args.get("key") or ""
+        if not keys:
+            return need("keys")
+        return press_keys(str(keys))
     if name == "mouse_move":
-        return mouse_move(_to_int(args["x"]), _to_int(args["y"]))
+        x = args.get("x"); y = args.get("y")
+        if x is None or y is None:
+            return need("x и y (координаты пикселей)")
+        return mouse_move(_to_int(x), _to_int(y))
     if name == "mouse_click":
         return mouse_click(
             _to_int(args.get("x")) if args.get("x") is not None else None,
@@ -601,7 +622,10 @@ def execute(name: str, args: dict) -> str:
             _to_int(args.get("clicks"), 1),
         )
     if name == "scroll":
-        return scroll(_to_int(args["amount"]))
+        amount = args.get("amount") or args.get("delta")
+        if amount is None:
+            return need("amount")
+        return scroll(_to_int(amount))
     if name == "wait_seconds":
         seconds = min(max(_to_int(args.get("seconds"), 2), 1), 10)
         time.sleep(seconds)
@@ -611,15 +635,24 @@ def execute(name: str, args: dict) -> str:
     if name == "list_windows":
         return list_windows()
     if name == "focus_window":
-        return focus_window(str(args["title"]))
+        title = args.get("title") or args.get("window") or args.get("name") or ""
+        if not title:
+            return need("title (точное название окна из list_windows)")
+        return focus_window(str(title))
     if name == "window_action":
-        return window_action(str(args["title"]), str(args.get("action", "focus")))
+        title = args.get("title") or args.get("window") or ""
+        if not title:
+            return need("title (точное название окна из list_windows)")
+        return window_action(str(title), str(args.get("action", "focus")))
     if name == "list_dir":
         return list_dir(args.get("path", "."))
     if name == "read_file":
-        return read_file(args["path"])
+        path = args.get("path") or args.get("file") or ""
+        if not path:
+            return need("path")
+        return read_file(str(path))
     if name == "look_at_screen":
-        return look_at_screen(args["question"])
+        return look_at_screen(str(args.get("question") or "Что сейчас на экране?"))
     return f"Unknown tool: {name}"
 
 

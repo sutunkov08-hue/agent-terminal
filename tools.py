@@ -18,19 +18,26 @@ SYSTEM = platform.system()
 
 def open_app(target: str) -> str:
     target = target.strip()
-    if SYSTEM == "Windows":
-        try:
-            os.startfile(target)
+    try:
+        if SYSTEM == "Windows":
+            try:
+                os.startfile(target)
+                return f"Opened: {target}"
+            except OSError:
+                subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
+                return f"Opened via cmd: {target}"
+        elif SYSTEM == "Darwin":
+            subprocess.Popen(["open", target])
             return f"Opened: {target}"
-        except OSError:
-            subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
-            return f"Opened via cmd: {target}"
-    elif SYSTEM == "Darwin":
-        subprocess.Popen(["open", target])
-        return f"Opened: {target}"
-    else:
-        subprocess.Popen(["xdg-open", target])
-        return f"Opened: {target}"
+        else:
+            subprocess.Popen(["xdg-open", target])
+            return f"Opened: {target}"
+    except Exception as e:
+        return (
+            f"ERROR: не смог открыть '{target}' ({type(e).__name__}). "
+            "Попробуй другое имя (например 'chrome', 'explorer', 'notepad') "
+            "или полный путь к файлу."
+        )
 
 
 def run_command(command: str, timeout: int = 30) -> str:

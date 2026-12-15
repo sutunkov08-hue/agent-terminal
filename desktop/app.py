@@ -85,16 +85,18 @@ def js_str(value) -> str:
 
 
 def describe_image(image_b64: str, question: str = ""):
-    """Спрашивает у vision-модели, что на картинке. None при ошибке."""
+    """Спрашивает у vision-модели, что на картинке. (текст | None, причина_ошибки)"""
     prompt = question or "Подробно опиши, что на изображении."
-    content = _vision_request(image_b64, prompt, agent.VISION_MODEL)
+    content, err = _vision_request(image_b64, prompt, agent.VISION_MODEL)
     if content is None:
         fallback = getattr(agent, "VISION_FALLBACK", "")
         if fallback and fallback != agent.VISION_MODEL:
-            content = _vision_request(image_b64, prompt, fallback)
+            content, err2 = _vision_request(image_b64, prompt, fallback)
             if content is not None:
                 agent.VISION_MODEL = fallback
-    return content
+                return content, ""
+            err = err2 or err
+    return content, err
 
 
 def _vision_request(image_b64: str, prompt: str, model: str):
@@ -121,13 +123,16 @@ def _vision_request(image_b64: str, prompt: str, model: str):
             timeout=600,
         )
         if resp.status_code != 200:
-            log_error("vision", RuntimeError(f"{resp.status_code}: {resp.text[:300]}"))
-            return None
+            detail = resp.text[:200]
+            log_error("vision", RuntimeError(f"{resp.status_code}: {detail}"))
+            return None, f"Ollama {resp.status_code}: {detail}"
         content = resp.json().get("message", {}).get("content", "").strip()
-        return content or None
-    except Exception:
+        if not content:
+            return None, "модель вернула пустой ответ"
+        return content, ""
+    except Exception as e:
         log_error("vision", sys.exc_info()[1])
-        return None
+        return None, f"{type(e).__name__}: {e}"
 
 
 class Api:
@@ -275,14 +280,21 @@ class Api:
         self.stop_flag = False
         self._emit("busy", cid, True)
         if image_b64:
-            desc = describe_image(image_b64, text)
+            self._emit(
+                "assistant",
+                cid,
+                "👀 Смотрю на картинку… (в первый раз докачаю модель зрения — это пару минут, дальше быстро)",
+            )
+            desc, err = describe_image(image_b64, text)
             if desc:
                 text = (text + "\n\n" if text else "") + (
                     "[Пользователь приложил изображение. Вот что на нём: " + desc + "]"
                 )
             else:
                 text = (text + "\n\n" if text else "") + (
-                    "[Пользователь приложил изображение, но не получилось его разобрать.]"
+                    "[Пользователь приложил изображение, но не получилось его разобрать: "
+                    + (err or "неизвестная причина")
+                    + ". Извинись и попроси описать картинку словами.]"
                 )
         chat["messages"].append({"role": "user", "content": text})
         chat["updated"] = time.time()

@@ -118,6 +118,10 @@
   .empty .hint:hover { border-color: var(--accent); color: var(--text); }
 
   .msg { margin: 10px 0; line-height: 1.65; max-width: 78%; }
+  .msg .msg-img {
+    display: block; max-width: 260px; max-height: 200px;
+    border-radius: 10px; border: 1px solid var(--border); margin-bottom: 7px;
+  }
   .msg.user {
     margin-left: auto; background: #1a1a26; border: 1px solid var(--border);
     padding: 10px 16px; border-radius: 16px 16px 4px 16px; white-space: pre-wrap;
@@ -338,11 +342,17 @@ const Aurora = {
     messagesEl.appendChild(emptyEl);
     emptyEl.style.display = "flex";
   },
-  _userNode(text) {
+  _userNode(text, imgUrl) {
     emptyEl.style.display = "none";
     const d = document.createElement("div");
     d.className = "msg user";
-    d.textContent = text;
+    if (imgUrl) {
+      const img = document.createElement("img");
+      img.className = "msg-img";
+      img.src = imgUrl;
+      d.appendChild(img);
+    }
+    if (text) d.appendChild(document.createTextNode(text));
     messagesEl.appendChild(d);
   },
   _assistantNode(text, isError) {
@@ -463,7 +473,10 @@ function sendOrStop() {
   if (!text && !imgB64) return;
   inputEl.value = "";
   autoGrow();
-  Aurora._userNode(text || "\uD83D\uDDBC " + (pendingImage ? pendingImage.name : "картинка"));
+  Aurora._userNode(
+    text || ("\uD83D\uDDBC " + (pendingImage ? pendingImage.name : "картинка")),
+    pendingImage ? pendingImage.url : null
+  );
   scrollBottom();
   clearAttach();
   const cid = activeChat || "new";
@@ -555,7 +568,7 @@ $("plusBtn").addEventListener("click", async () => {
     if (!window.pywebview || !pywebview.api) return;
     const r = await pywebview.api.pick_image();
     if (r && r.ok) {
-      pendingImage = { name: r.name, b64: r.b64 };
+      pendingImage = { name: r.name, b64: r.b64, url: "data:" + mimeFor(r.name) + ";base64," + r.b64 };
       renderAttach();
     } else if (r && r.error) {
       const row = $("attachRow");
