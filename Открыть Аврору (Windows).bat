@@ -69,11 +69,10 @@ set "OLLAMA_EXE=%LOCALAPPDATA%\Programs\Ollama\ollama.exe"
 del OllamaSetup.exe >nul 2>&1
 
 :have_ollama
-echo [3/4] Проверяю модели (при первом запуске скачаются сами, ~6 ГБ — это долго)...
+echo [3/4] Проверяю модели (при первом запуске скачается ~2 ГБ, один раз)...
 curl -s -o nul http://localhost:11434 2>nul || start "" /min "!OLLAMA_EXE!" serve
 timeout /t 3 /nobreak >nul
-"!OLLAMA_EXE!" list 2>nul | findstr /c:"qwen2.5:7b" >nul || "!OLLAMA_EXE!" pull qwen2.5:7b
-"!OLLAMA_EXE!" list 2>nul | findstr /c:"qwen2.5vl:3b" >nul || "!OLLAMA_EXE!" pull qwen2.5vl:3b
+"!OLLAMA_EXE!" list 2>nul | findstr /c:"qwen2.5:3b" >nul || "!OLLAMA_EXE!" pull qwen2.5:3b
 
 echo [4/4] Запускаю агента...
 "!PYTHON_CMD!" -m pip install -r requirements.txt --quiet --disable-pip-version-check

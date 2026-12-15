@@ -56,18 +56,22 @@ def _load_config() -> dict:
 
 def save_config() -> None:
     """Сохраняет выбранную модель и режим (CPU/GPU), чтобы не подбирать заново."""
+    global TUNED
     try:
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"num_gpu": NUM_GPU, "chat_model": CHAT_MODEL}, f)
+            json.dump({"num_gpu": NUM_GPU, "chat_model": CHAT_MODEL, "tuned": TUNED}, f)
     except Exception:
         pass
 
+
+TUNED = False
 
 _CFG = _load_config()
 if isinstance(_CFG.get("num_gpu"), int):
     NUM_GPU = _CFG["num_gpu"]
 if _CFG.get("chat_model"):
     CHAT_MODEL = _CFG["chat_model"]
+TUNED = bool(_CFG.get("tuned"))
 
 TOOLS = [
     {
@@ -462,6 +466,7 @@ def tune_for_speed():
         ok2, _d, tps2 = probe_speed(cheap)
         if ok2 and tps2 and tps2 >= tps * 1.4:
             CHAT_MODEL = cheap
+            TUNED = True
             save_config()
             return cheap
     return None
@@ -487,7 +492,7 @@ def looks_like_oom(detail: str) -> bool:
 
 
 def repair_chat_model(last_detail: str = "") -> bool:
-    global NUM_GPU, CHAT_MODEL
+    global NUM_GPU, CHAT_MODEL, TUNED
 
     if NUM_GPU != 0 and last_detail and looks_like_gpu_error(last_detail):
         ui.warn("Проблема с видеокартой. Переключаюсь на процессор (медленнее, но надёжно)...")
@@ -512,6 +517,7 @@ def repair_chat_model(last_detail: str = "") -> bool:
             ok, _d = probe(model)
             if ok:
                 CHAT_MODEL = model
+                TUNED = True
                 save_config()
                 ui.success(f"Работаю на модели {model} — она влезает в твою память")
                 return True
@@ -545,6 +551,7 @@ def repair_chat_model(last_detail: str = "") -> bool:
     ok, detail = probe(FALLBACK_MODEL)
     if ok:
         CHAT_MODEL = FALLBACK_MODEL
+        TUNED = True
         save_config()
         ui.success(f"Работаю на модели {FALLBACK_MODEL} (она легче)")
         return True
@@ -554,6 +561,7 @@ def repair_chat_model(last_detail: str = "") -> bool:
         ok, _ = probe(FALLBACK_MODEL)
         if ok:
             CHAT_MODEL = FALLBACK_MODEL
+            TUNED = True
             save_config()
             ui.success(f"Работаю на модели {FALLBACK_MODEL} на процессоре")
             return True
@@ -654,6 +662,7 @@ def main() -> None:
     print()
     if NUM_GPU == 0 and CHAT_MODEL not in CHEAP_MODELS:
         CHAT_MODEL = FALLBACK_MODEL
+        TUNED = True
         save_config()
         ui.info("Видеокарты нет — сразу включаю модель полегче, чтобы отвечала шустрее")
     ui.banner(CHAT_MODEL, VISION_MODEL)
@@ -681,7 +690,7 @@ def main() -> None:
 
     with ui.Spinner("Проверяю модель"):
         ok, detail = probe(CHAT_MODEL)
-    if ok:
+    if ok and not TUNED:
         switched = tune_for_speed()
         if switched:
             ui.success(f"Переключился на {switched} — на твоём ПК она заметно быстрее")

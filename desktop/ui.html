@@ -416,6 +416,7 @@ const Aurora = {
     $("overlay").classList.add("show");
   },
   status(st) {
+    connected = true;
     const dot = $("stDot"), t = $("stText"), warn = $("warn");
     if (!st.ollama) {
       dot.className = "dot off";
@@ -567,6 +568,14 @@ $("plusBtn").addEventListener("click", async () => {
     }
   } catch (e) {}
 });
+
+let connected = false;
+const connectT0 = Date.now();
+setInterval(() => {
+  if (connected) return;
+  const sec = Math.floor((Date.now() - connectT0) / 1000);
+  $("stText").textContent = "Подключение… " + sec + " сек" + (sec > 25 ? " (первый запуск бывает долгим)" : "");
+}, 1000);
 
 window.addEventListener("pywebviewready", async () => {
   updateSendBtn();

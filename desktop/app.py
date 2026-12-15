@@ -438,14 +438,22 @@ def _note(text: str) -> None:
 
 
 def warmup() -> None:
-    try:
-        requests.get(f"{OLLAMA_URL}/api/tags", timeout=4)
-    except requests.ConnectionError:
+    # Ollama могла ещё запускаться — ждём до ~20 сек
+    for _ in range(10):
+        try:
+            requests.get(f"{OLLAMA_URL}/api/tags", timeout=4)
+            break
+        except requests.ConnectionError:
+            time.sleep(2)
+    else:
         return
     if agent.NUM_GPU == 0 and agent.CHAT_MODEL not in agent.CHEAP_MODELS:
         agent.CHAT_MODEL = agent.FALLBACK_MODEL
+        agent.TUNED = True
         agent.save_config()
         _note("Видеокарты нет — сразу включаю модель полегче")
+    elif agent.TUNED:
+        _note("Загружаю модель — почти готово")
     else:
         _note("Загружаю модель — это до минуты, дальше будет быстрее")
     try:
@@ -456,7 +464,7 @@ def warmup() -> None:
     if not ok:
         _note("Настраиваю модель под твой ПК — это один раз, потом запомню")
         repair_chat_model(detail)
-    else:
+    elif not agent.TUNED:
         switched = agent.tune_for_speed()
         if switched:
             print(f"[Аврора] переключилась на {switched} — на этом ПК она заметно быстрее")
