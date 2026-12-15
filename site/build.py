@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Builds site/download.html: a self-contained page that packs the agent
 into a ZIP entirely in the browser (no server, no GitHub)."""
+import base64
 import html
 import pathlib
-import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -11,21 +11,24 @@ FILES = [
     "agent.py",
     "tools.py",
     "ui.py",
+    "desktop/app.py",
+    "desktop/ui.html",
     "requirements.txt",
     "README.md",
     "install.sh",
     "Запустить (Windows).bat",
     "Запустить (Linux и Mac).sh",
+    "Открыть Аврору (Windows).bat",
+    "Открыть Аврору (Linux и Mac).sh",
 ]
 
 
 def load(name: str) -> str:
     data = (ROOT / name).read_bytes()
-    text = data.decode("utf-8")
-    assert "</script" not in text.lower(), f"unsafe content in {name}"
     if name.endswith(".bat"):
-        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
-    return text
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\n", "\r\n")
+        data = text.encode("utf-8")
+    return base64.b64encode(data).decode("ascii")
 
 
 payload = "\n".join(
@@ -111,13 +114,18 @@ function buildZip(files) {
   return new Blob([...chunks, ...central, eocd], { type: "application/zip" });
 }
 
+function b64ToU8(b64) {
+  const bin = atob(b64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+
 function collectFiles() {
   const nodes = document.querySelectorAll('script[type="text/plain"][data-name]');
   const files = [];
   for (const node of nodes) {
-    let text = node.textContent;
-    if (text.startsWith("\n")) text = text.slice(1);
-    files.push({ name: node.dataset.name, u8: new TextEncoder().encode(text) });
+    files.push({ name: node.dataset.name, u8: b64ToU8(node.textContent.trim()) });
   }
   return files;
 }
@@ -259,7 +267,7 @@ PAGE = """<!DOCTYPE html>
   let total = 0;
   for (const node of document.querySelectorAll('script[type="text/plain"][data-name]')) {
     const li = document.createElement("li");
-    const kb = Math.round(new TextEncoder().encode(node.textContent).length / 102.4) / 10;
+    const kb = Math.round(b64ToU8(node.textContent.trim()).length / 102.4) / 10;
     li.textContent = node.dataset.name + "  (" + kb + " КБ)";
     list.appendChild(li);
     total++;

@@ -1,0 +1,342 @@
+import json
+import os
+import sys
+import threading
+import time
+import uuid
+
+import requests
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(BASE)
+sys.path.insert(0, ROOT)
+
+import webview
+
+import agent
+from agent import (
+    DANGEROUS,
+    FALLBACK_MODEL,
+    GPU_ERROR_WORDS,
+    OLLAMA_URL,
+    SYSTEM_PROMPT,
+    TOOLS,
+    ModelError,
+    ensure_model,
+    execute,
+    model_exists,
+    ollama_version,
+    probe,
+    pull_model,
+    repair_chat_model,
+)
+
+STORE = os.path.join(BASE, "aurora_chats.json")
+MAX_STEPS = 15
+
+
+def load_store() -> dict:
+    if os.path.exists(STORE):
+        try:
+            with open(STORE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"chats": {}}
+
+
+STATE = load_store()
+STATE.setdefault("chats", {})
+
+
+def save_store() -> None:
+    try:
+        with open(STORE, "w", encoding="utf-8") as f:
+            json.dump(STATE, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def js_str(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+class Api:
+    def __init__(self):
+        self.window = None
+        self.active_chat = None
+        self.busy = False
+        self.stop_flag = False
+        self.confirm_events = {}
+        self.maximized = False
+
+    def evaluate(self, code: str) -> None:
+        if self.window:
+            try:
+                self.window.evaluate_js(code)
+            except Exception:
+                pass
+
+    def sidebar(self) -> None:
+        items = sorted(
+            STATE["chats"].values(),
+            key=lambda c: c.get("updated", 0),
+            reverse=True,
+        )
+        data = [
+            {"id": c["id"], "title": c["title"], "active": c["id"] == self.active_chat}
+            for c in items
+        ]
+        self.evaluate(f"Aurora.sidebar({js_str(data)})")
+
+    def status(self):
+        try:
+            requests.get(f"{OLLAMA_URL}/api/tags", timeout=4)
+            version = ollama_version()
+            ok = version >= (0, 3, 0)
+            return {"ollama": True, "version": ".".join(map(str, version)), "ok": ok}
+        except requests.ConnectionError:
+            return {"ollama": False}
+
+    def ui_ready(self):
+        self.sidebar()
+        if self.active_chat and self.active_chat in STATE["chats"]:
+            chat = STATE["chats"][self.active_chat]
+            self.evaluate(f"Aurora.loadChat({js_str(chat['id'])}, {js_str(chat['messages'])})")
+        return {"status": self.status()}
+
+    def new_chat(self):
+        self.active_chat = None
+        self.evaluate("Aurora.clearArea()")
+        self.sidebar()
+        return {"ok": True}
+
+    def open_chat(self, cid: str):
+        if cid in STATE["chats"]:
+            self.active_chat = cid
+            chat = STATE["chats"][cid]
+            self.evaluate(f"Aurora.loadChat({js_str(cid)}, {js_str(chat['messages'])})")
+            self.sidebar()
+        return {"ok": True}
+
+    def delete_chat(self, cid: str):
+        STATE["chats"].pop(cid, None)
+        if self.active_chat == cid:
+            self.active_chat = None
+            self.evaluate("Aurora.clearArea()")
+        save_store()
+        self.sidebar()
+        return {"ok": True}
+
+    def stop(self):
+        self.stop_flag = True
+        return {"ok": True}
+
+    def send(self, cid, text: str):
+        if self.busy:
+            return {"ok": False, "error": "Агент уже занят"}
+        text = (text or "").strip()
+        if not text:
+            return {"ok": False, "error": "Пустое сообщение"}
+        if cid == "new" or cid is None:
+            cid = uuid.uuid4().hex
+            STATE["chats"][cid] = {
+                "id": cid,
+                "title": (text[:40] + ("…" if len(text) > 40 else "")),
+                "messages": [],
+                "updated": time.time(),
+            }
+            self.active_chat = cid
+        threading.Thread(target=self._generate, args=(cid, text), daemon=True).start()
+        return {"ok": True, "chatId": cid}
+
+    def _emit(self, event: str, *args) -> None:
+        parts = ", ".join(js_str(a) for a in args)
+        self.evaluate(f"Aurora.{event}({parts})")
+
+    def _generate(self, cid: str, text: str) -> None:
+        chat = STATE["chats"][cid]
+        self.busy = True
+        self.stop_flag = False
+        self._emit("busy", cid, True)
+        try:
+            chat["messages"].append({"role": "user", "content": text})
+            chat["updated"] = time.time()
+            save_store()
+            self.sidebar()
+
+            for _ in range(MAX_STEPS):
+                if self.stop_flag:
+                    self._emit("assistant", cid, "⏹ Остановлено пользователем.")
+                    break
+                assistant_msg, error = self._stream_round(cid)
+                if error is not None:
+                    if agent.handle_model_error(error):
+                        assistant_msg, error = self._stream_round(cid)
+                    if error is not None:
+                        self._emit("assistant", cid, f"✗ Ошибка Ollama ({error.status}): {error.detail}")
+                        break
+                if assistant_msg is None:
+                    break
+                chat["messages"].append(assistant_msg)
+                tool_calls = assistant_msg.get("tool_calls") or []
+                if not tool_calls:
+                    break
+                for call in tool_calls:
+                    fn = call.get("function", {})
+                    name = fn.get("name", "?")
+                    args = fn.get("arguments") or {}
+                    preview = ", ".join(f"{k}={v}" for k, v in list(args.items())[:3])
+                    self._emit("tool", cid, name, preview)
+                    try:
+                        result = execute(name, args)
+                    except Exception as err:
+                        result = f"Tool error: {err}"
+                    self._emit("toolResult", cid, str(result)[:600])
+                    chat["messages"].append({"role": "tool", "content": str(result), "name": name})
+                chat["updated"] = time.time()
+                save_store()
+            else:
+                self._emit("assistant", cid, "⚠ Достигнут лимит шагов на одно сообщение.")
+            chat["updated"] = time.time()
+            save_store()
+            self.sidebar()
+        finally:
+            self.busy = False
+            self._emit("busy", cid, False)
+
+    def _stream_round(self, cid: str):
+        chat = STATE["chats"][cid]
+        options = {"num_ctx": 4096}
+        if agent.NUM_GPU is not None:
+            options["num_gpu"] = agent.NUM_GPU
+        payload = {
+            "model": agent.CHAT_MODEL,
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + chat["messages"],
+            "tools": TOOLS,
+            "stream": True,
+            "options": options,
+        }
+        content_parts = []
+        tool_calls = []
+        last_flush = time.time()
+        try:
+            resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, stream=True, timeout=600)
+            if resp.status_code != 200:
+                try:
+                    detail = resp.json().get("error", "")
+                except Exception:
+                    detail = ""
+                return None, ModelError(resp.status_code, detail or resp.text[:300])
+            for line in resp.iter_lines():
+                if self.stop_flag:
+                    break
+                if not line:
+                    continue
+                data = json.loads(line)
+                if "error" in data:
+                    return None, ModelError(500, data["error"])
+                msg = data.get("message") or {}
+                delta = msg.get("content") or ""
+                if delta:
+                    content_parts.append(delta)
+                    now = time.time()
+                    if now - last_flush > 0.06:
+                        self._emit("delta", cid, delta)
+                        last_flush = now
+                if msg.get("tool_calls"):
+                    tool_calls = msg["tool_calls"]
+                if data.get("done"):
+                    break
+        except requests.ConnectionError:
+            return None, ModelError(500, "Ollama перестала отвечать (connection refused)")
+        if content_parts:
+            self._emit("delta", cid, "".join(content_parts))
+        message = {"role": "assistant", "content": "".join(content_parts)}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return message, None
+
+    def confirm_resolve(self, rid: str, value: bool):
+        entry = self.confirm_events.get(rid)
+        if entry:
+            entry["result"] = bool(value)
+            entry["ev"].set()
+        return {"ok": True}
+
+    def win_minimize(self):
+        if self.window:
+            self.window.minimize()
+        return {"ok": True}
+
+    def win_maximize(self):
+        if self.window:
+            if self.maximized:
+                self.window.restore()
+                self.maximized = False
+            else:
+                self.window.maximize()
+                self.maximized = True
+        return {"ok": True}
+
+    def win_close(self):
+        if self.window:
+            self.window.destroy()
+        return {"ok": True}
+
+
+def gui_confirm(text: str) -> bool:
+    rid = uuid.uuid4().hex
+    entry = {"ev": threading.Event(), "result": False}
+    API.confirm_events[rid] = entry
+    API._emit("confirm", rid, text)
+    entry["ev"].wait(180)
+    API.confirm_events.pop(rid, None)
+    return entry["result"]
+
+
+agent.confirm = gui_confirm
+
+API = Api()
+
+
+def read_ui() -> str:
+    with open(os.path.join(BASE, "ui.html"), "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def warmup() -> None:
+    try:
+        requests.get(f"{OLLAMA_URL}/api/tags", timeout=4)
+    except requests.ConnectionError:
+        return
+    try:
+        ensure_model(agent.CHAT_MODEL)
+    except ModelError:
+        return
+    ok, detail = probe(agent.CHAT_MODEL)
+    if not ok:
+        repair_chat_model(detail)
+
+
+def main() -> None:
+    api = Api()
+    API.window = None
+    window = webview.create_window(
+        "Аврора — ИИ-агент",
+        html=read_ui(),
+        js_api=api,
+        width=1150,
+        height=740,
+        min_size=(840, 560),
+        frameless=True,
+        easy_drag=False,
+        background_color="#0b0b10",
+    )
+    api.window = window
+    threading.Thread(target=warmup, daemon=True).start()
+    webview.start(debug=False)
+
+
+if __name__ == "__main__":
+    main()
