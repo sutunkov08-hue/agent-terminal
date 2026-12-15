@@ -36,7 +36,8 @@ CHAT_MODEL = os.environ.get("AGENT_MODEL", "qwen2.5:7b")
 VISION_MODEL = os.environ.get("AGENT_VISION_MODEL", "qwen2.5vl:3b")
 VISION_FALLBACK = "moondream"
 FALLBACK_MODEL = "qwen2.5:3b"
-CHEAP_MODELS = ("qwen2.5:3b", "qwen2.5:1.5b", "qwen2.5:0.5b")
+CHEAP_MODELS = ("qwen2.5:3b", "qwen2.5:1.5b")  # 0.5b не берём: пишет коряво
+OOM_MODELS = ("qwen2.5:3b", "qwen2.5:1.5b", "qwen2.5:0.5b")  # последний шанс при нехватке памяти
 MIN_TPS = 3.0
 CONFIRM_COMMANDS = "--yes" not in sys.argv
 
@@ -298,7 +299,9 @@ SYSTEM_PROMPT = (
     "5. After your actions, call look_at_screen again to verify the result before telling the user it worked.\n"
     "6. Do one small step at a time.\n"
     "7. Never do destructive things (deleting files, formatting, shutting down) unless the user "
-    "explicitly asked for exactly that."
+    "explicitly asked for exactly that.\n"
+    "8. Write short, clear and grammatical Russian. No rambling, no repeating yourself. "
+    "When you write code, always put it in a fenced block with the language, e.g. ```html ... ```."
 )
 
 DANGEROUS = ("rm -rf /", "mkfs", "format ", "shutdown", "del /f /s /q c:\\")
@@ -476,6 +479,25 @@ def tune_for_speed():
     return None
 
 
+def maybe_upgrade_tiny_model():
+    """Если работает крошечная 0.5b (корявые тексты) — пробуем поставить 1.5b.
+    Возвращает имя новой модели или None."""
+    global CHAT_MODEL, TUNED
+    if CHAT_MODEL != "qwen2.5:0.5b":
+        return None
+    try:
+        ensure_model("qwen2.5:1.5b")
+    except ModelError:
+        return None
+    ok, _d = probe("qwen2.5:1.5b")
+    if not ok:
+        return None
+    CHAT_MODEL = "qwen2.5:1.5b"
+    TUNED = True
+    save_config()
+    return CHAT_MODEL
+
+
 def looks_like_gpu_error(detail: str) -> bool:
     low = detail.lower()
     return any(w in low for w in GPU_ERROR_WORDS)
@@ -510,7 +532,7 @@ def repair_chat_model(last_detail: str = "") -> bool:
 
     if last_detail and looks_like_oom(last_detail):
         ui.warn("Твоему ПК не хватило памяти для этой модели. Перехожу на поменьше...")
-        for model in CHEAP_MODELS:
+        for model in OOM_MODELS:
             if model == CHAT_MODEL:
                 continue
             try:
@@ -699,6 +721,9 @@ def main() -> None:
         TUNED = True
         save_config()
         ui.info("Видеокарты нет — сразу включаю модель полегче, чтобы отвечала шустрее")
+    upgraded = maybe_upgrade_tiny_model()
+    if upgraded:
+        ui.info(f"Обновил модель на {upgraded} — она пишет заметно грамотнее")
     ui.banner(CHAT_MODEL, VISION_MODEL)
 
     try:

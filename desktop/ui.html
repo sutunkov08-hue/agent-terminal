@@ -212,6 +212,30 @@
     display: none; align-items: center; justify-content: center;
   }
   .overlay.show { display: flex; }
+
+  .preview-box {
+    width: min(880px, 88vw); height: min(640px, 82vh);
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    box-shadow: 0 30px 80px rgba(0,0,0,.6); display: flex; flex-direction: column; overflow: hidden;
+  }
+  .preview-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    font-size: 13.5px; color: var(--dim); letter-spacing: .5px;
+  }
+  .preview-head button {
+    border: none; background: transparent; color: var(--dim); font-size: 15px;
+    cursor: pointer; padding: 4px 8px; border-radius: 6px;
+  }
+  .preview-head button:hover { background: #1c1c28; color: var(--text); }
+  .preview-box iframe { flex: 1; border: none; background: #fff; width: 100%; }
+  .preview-btn {
+    margin-top: 8px; display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border); background: #14141d; color: var(--dim);
+    padding: 6px 12px; border-radius: 9px; font-size: 12.5px; cursor: pointer;
+    transition: color .15s, border-color .15s;
+  }
+  .preview-btn:hover { color: var(--accent2); border-color: var(--accent); }
   .dialog {
     width: 440px; background: var(--card); border: 1px solid var(--border);
     border-radius: 16px; padding: 24px; box-shadow: 0 30px 80px rgba(0,0,0,.6);
@@ -296,6 +320,13 @@
     </div>
   </div>
 
+  <div class="overlay" id="previewOv">
+    <div class="preview-box">
+      <div class="preview-head"><span>👁 Предпросмотр HTML</span><button id="previewClose" title="Закрыть">✕</button></div>
+      <iframe id="previewFrame" sandbox="allow-scripts allow-modals"></iframe>
+    </div>
+  </div>
+
 <script>
 const $ = (id) => document.getElementById(id);
 const messagesEl = $("messages"), emptyEl = $("empty"), inputEl = $("input");
@@ -362,6 +393,7 @@ const Aurora = {
     d.innerHTML = '<span class="bullet">⏺</span><div class="body"></div>';
     d.querySelector(".body").textContent = text;
     messagesEl.appendChild(d);
+    attachPreviewBtn(d);
     scrollBottom();
     return d;
   },
@@ -370,6 +402,7 @@ const Aurora = {
     if (!currentAssistant) currentAssistant = Aurora._assistantNode("");
     const body = currentAssistant.querySelector(".body");
     body.textContent += chunk;
+    attachPreviewBtn(currentAssistant);
     scrollBottom();
   },
   tool(cid, name, preview) {
@@ -583,6 +616,41 @@ $("plusBtn").addEventListener("click", async () => {
 });
 
 let connected = false;
+
+// --- Предпросмотр HTML-кода из ответов ---
+function extractHtml(text) {
+  const m = text.match(/```html\s*\n([\s\S]*?)```/i)
+    || text.match(/```\s*\n(<!DOCTYPE[\s\S]*?)```/i)
+    || text.match(/```\s*\n(<html[\s\S]*?)```/i);
+  return m ? m[1] : null;
+}
+
+function attachPreviewBtn(node) {
+  const body = node.querySelector(".body");
+  if (!body || node.querySelector(".preview-btn")) return;
+  const html = extractHtml(body.textContent);
+  if (!html) return;
+  const btn = document.createElement("button");
+  btn.className = "preview-btn";
+  btn.textContent = "👁 Как это выглядит";
+  btn.onclick = () => openPreview(html);
+  node.appendChild(btn);
+}
+
+function openPreview(html) {
+  $("previewFrame").srcdoc = html;
+  $("previewOv").classList.add("show");
+}
+
+function closePreview() {
+  $("previewOv").classList.remove("show");
+  $("previewFrame").srcdoc = "";
+}
+$("previewClose").addEventListener("click", closePreview);
+$("previewOv").addEventListener("click", (e) => {
+  if (e.target === $("previewOv")) closePreview();
+});
+
 const connectT0 = Date.now();
 setInterval(() => {
   if (connected) return;

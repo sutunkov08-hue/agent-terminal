@@ -463,6 +463,9 @@ def warmup() -> None:
         agent.TUNED = True
         agent.save_config()
         _note("Видеокарты нет — сразу включаю модель полегче")
+    upgraded = agent.maybe_upgrade_tiny_model()
+    if upgraded:
+        _note("Обновила модель на покачественнее: " + upgraded)
     elif agent.TUNED:
         _note("Загружаю модель — почти готово")
     else:
