@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -41,6 +42,7 @@ except ImportError as e:
 
 import agent
 from agent import (
+    OLLAMA_URL,
     SYSTEM_PROMPT,
     TOOLS,
     ModelError,
@@ -80,6 +82,40 @@ def save_store() -> None:
 
 def js_str(value) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def describe_image(image_b64: str, question: str = ""):
+    """Спрашивает у vision-модели, что на картинке. None при ошибке."""
+    try:
+        ensure_model(agent.VISION_MODEL)
+    except Exception:
+        log_error("vision pull", sys.exc_info()[1])
+    try:
+        resp = requests.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": agent.VISION_MODEL,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (question or "Подробно опиши, что на изображении."),
+                        "images": [image_b64],
+                    }
+                ],
+                "stream": False,
+                "options": {"num_ctx": 4096},
+                "keep_alive": "30m",
+            },
+            timeout=600,
+        )
+        if resp.status_code != 200:
+            log_error("vision", RuntimeError(f"{resp.status_code}: {resp.text[:300]}"))
+            return None
+        content = resp.json().get("message", {}).get("content", "").strip()
+        return content or None
+    except Exception:
+        log_error("vision", sys.exc_info()[1])
+        return None
 
 
 class Api:
@@ -158,11 +194,40 @@ class Api:
         self.stop_flag = True
         return {"ok": True}
 
-    def send(self, cid, text: str):
+    def pick_image(self):
+        """Диатор выбора картинки с диска -> base64 для фронтенда."""
+        try:
+            if not self.window:
+                return {"ok": False, "error": "Окно ещё не готово"}
+            result = self.window.create_file_dialog(
+                webview.OPEN_DIALOG,
+                allow_multiple=False,
+                file_types=(
+                    "Изображения (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp)",
+                    "Все файлы (*.*)",
+                ),
+            )
+            if not result:
+                return {"ok": False, "error": ""}
+            path = result[0] if isinstance(result, (list, tuple)) else result
+            with open(path, "rb") as f:
+                raw = f.read()
+            if len(raw) > 8 * 1024 * 1024:
+                return {"ok": False, "error": "Картинка слишком большая (нужно меньше 8 МБ)"}
+            return {
+                "ok": True,
+                "name": os.path.basename(str(path)),
+                "b64": base64.b64encode(raw).decode("ascii"),
+            }
+        except Exception:
+            log_error("pick_image", sys.exc_info()[1])
+            return {"ok": False, "error": "Не получилось открыть файл"}
+
+    def send(self, cid, text: str, image_b64=None):
         if self.busy:
             return {"ok": False, "error": "Агент уже занят"}
         text = (text or "").strip()
-        if not text:
+        if not text and not image_b64:
             return {"ok": False, "error": "Пустое сообщение"}
         if cid == "new" or cid is None:
             cid = uuid.uuid4().hex
@@ -173,16 +238,18 @@ class Api:
                 "updated": time.time(),
             }
             self.active_chat = cid
-        threading.Thread(target=self._generate_safe, args=(cid, text), daemon=True).start()
+        threading.Thread(
+            target=self._generate_safe, args=(cid, text, image_b64), daemon=True
+        ).start()
         return {"ok": True, "chatId": cid}
 
     def _emit(self, event: str, *args) -> None:
         parts = ", ".join(js_str(a) for a in args)
         self.evaluate(f"Aurora.{event}({parts})")
 
-    def _generate_safe(self, cid: str, text: str) -> None:
+    def _generate_safe(self, cid: str, text: str, image_b64=None) -> None:
         try:
-            self._generate(cid, text)
+            self._generate(cid, text, image_b64)
         except Exception:
             log_error("generate", sys.exc_info()[1])
             self._emit("assistant", cid, "✗ Внутренняя ошибка — подробности в desktop/aurora_error.log")
@@ -190,11 +257,21 @@ class Api:
             self.busy = False
             self._emit("busy", cid, False)
 
-    def _generate(self, cid: str, text: str) -> None:
+    def _generate(self, cid: str, text: str, image_b64=None) -> None:
         chat = STATE["chats"][cid]
         self.busy = True
         self.stop_flag = False
         self._emit("busy", cid, True)
+        if image_b64:
+            desc = describe_image(image_b64, text)
+            if desc:
+                text = (text + "\n\n" if text else "") + (
+                    "[Пользователь приложил изображение. Вот что на нём: " + desc + "]"
+                )
+            else:
+                text = (text + "\n\n" if text else "") + (
+                    "[Пользователь приложил изображение, но не получилось его разобрать.]"
+                )
         chat["messages"].append({"role": "user", "content": text})
         chat["updated"] = time.time()
         save_store()

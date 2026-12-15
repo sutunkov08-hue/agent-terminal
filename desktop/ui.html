@@ -157,6 +157,23 @@
     background: rgba(248,113,113,.08); border: 1px solid rgba(248,113,113,.35);
     color: #fca5a5; font-size: 13px;
   }
+  .attach-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .attach-row:empty { display: none; }
+  .attach-chip {
+    display: flex; align-items: center; gap: 8px; padding: 5px 10px 5px 5px;
+    background: #14141d; border: 1px solid var(--border); border-radius: 10px;
+    font-size: 12.5px; color: var(--dim);
+  }
+  .attach-chip img {
+    width: 34px; height: 34px; object-fit: cover; border-radius: 7px; display: block;
+  }
+  .attach-chip .n { max-width: 160px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .attach-chip .x {
+    cursor: pointer; color: #666; padding: 2px 5px; border-radius: 5px; font-size: 13px;
+  }
+  .attach-chip .x:hover { color: var(--red); background: rgba(248,113,113,.12); }
+  .attach-chip.err { color: #fca5a5; border-color: rgba(248,113,113,.35); }
+
   .input-bar {
     display: flex; align-items: flex-end; gap: 10px;
     border: 1.6px solid var(--blue); border-radius: 15px;
@@ -231,11 +248,11 @@
   <section class="main">
     <div class="titlebar">
       <span class="title">✻ АВРОРА — ИИ-агент</span>
-      <div class="drag"></div>
+      <div class="drag pywebview-drag-region"></div>
       <div class="win-controls">
-        <button onclick="pywebview.api.win_minimize()">─</button>
-        <button onclick="pywebview.api.win_maximize()">▢</button>
-        <button class="close" onclick="pywebview.api.win_close()">✕</button>
+        <button id="winMin" title="Свернуть">─</button>
+        <button id="winMax" title="Развернуть">▢</button>
+        <button id="winClose" class="close" title="Закрыть">✕</button>
       </div>
     </div>
 
@@ -254,8 +271,9 @@
 
     <div class="input-zone">
       <div class="ollama-warn" id="warn"></div>
+      <div class="attach-row" id="attachRow"></div>
       <div class="input-bar">
-        <button class="plus" id="plusBtn" title="Новый чат">+</button>
+        <button class="plus" id="plusBtn" title="Прикрепить картинку">+</button>
         <textarea id="input" rows="1" placeholder="Напиши, что сделать… (Enter — отправить)"></textarea>
         <button class="send" id="sendBtn">↑</button>
       </div>
@@ -438,13 +456,15 @@ function updateSendBtn() {
 function sendOrStop() {
   if (busy) { pywebview.api.stop(); return; }
   const text = inputEl.value.trim();
-  if (!text) return;
+  const imgB64 = pendingImage ? pendingImage.b64 : null;
+  if (!text && !imgB64) return;
   inputEl.value = "";
   autoGrow();
-  Aurora._userNode(text);
+  Aurora._userNode(text || "\uD83D\uDDBC " + (pendingImage ? pendingImage.name : "картинка"));
   scrollBottom();
+  clearAttach();
   const cid = activeChat || "new";
-  pywebview.api.send(cid, text).then((r) => {
+  pywebview.api.send(cid, text, imgB64).then((r) => {
     if (r && r.chatId) activeChat = r.chatId;
   });
 }
@@ -475,7 +495,76 @@ inputEl.addEventListener("keydown", (e) => {
 });
 $("sendBtn").onclick = sendOrStop;
 $("newChat").onclick = () => pywebview.api.new_chat();
-$("plusBtn").onclick = () => pywebview.api.new_chat();
+
+function apiCall(method) {
+  try {
+    if (!window.pywebview || !pywebview.api || typeof pywebview.api[method] !== "function") return;
+    const p = pywebview.api[method]();
+    if (p && p.catch) p.catch(() => {});
+  } catch (e) {}
+}
+$("winMin").addEventListener("click", () => apiCall("win_minimize"));
+$("winMax").addEventListener("click", () => apiCall("win_maximize"));
+$("winClose").addEventListener("click", () => apiCall("win_close"));
+
+let pendingImage = null;
+
+function mimeFor(name) {
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  if (ext === "png") return "image/png";
+  if (ext === "gif") return "image/gif";
+  if (ext === "webp") return "image/webp";
+  if (ext === "bmp") return "image/bmp";
+  return "image/jpeg";
+}
+
+function clearAttach() {
+  pendingImage = null;
+  $("attachRow").innerHTML = "";
+}
+
+function renderAttach() {
+  const row = $("attachRow");
+  row.innerHTML = "";
+  if (!pendingImage) return;
+  const chip = document.createElement("div");
+  chip.className = "attach-chip";
+  const img = document.createElement("img");
+  img.src = "data:" + mimeFor(pendingImage.name) + ";base64," + pendingImage.b64;
+  const name = document.createElement("span");
+  name.className = "n";
+  name.textContent = pendingImage.name;
+  name.title = pendingImage.name;
+  const x = document.createElement("span");
+  x.className = "x";
+  x.textContent = "\u2715";
+  x.title = "Убрать картинку";
+  x.onclick = clearAttach;
+  chip.appendChild(img);
+  chip.appendChild(name);
+  chip.appendChild(x);
+  row.appendChild(chip);
+  inputEl.focus();
+}
+
+$("plusBtn").addEventListener("click", async () => {
+  try {
+    if (!window.pywebview || !pywebview.api) return;
+    const r = await pywebview.api.pick_image();
+    if (r && r.ok) {
+      pendingImage = { name: r.name, b64: r.b64 };
+      renderAttach();
+    } else if (r && r.error) {
+      const row = $("attachRow");
+      row.innerHTML = "";
+      const chip = document.createElement("div");
+      chip.className = "attach-chip err";
+      chip.textContent = "\u26a0 " + r.error;
+      row.appendChild(chip);
+      setTimeout(() => { if (!pendingImage) row.innerHTML = ""; }, 4000);
+    }
+  } catch (e) {}
+});
 
 window.addEventListener("pywebviewready", async () => {
   updateSendBtn();
