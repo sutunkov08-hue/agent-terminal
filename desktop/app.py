@@ -433,17 +433,28 @@ def read_ui() -> str:
         return f.read()
 
 
+def _note(text: str) -> None:
+    API._emit("status", {"ollama": True, "ok": True, "note": text})
+
+
 def warmup() -> None:
     try:
         requests.get(f"{OLLAMA_URL}/api/tags", timeout=4)
     except requests.ConnectionError:
         return
+    if agent.NUM_GPU == 0 and agent.CHAT_MODEL not in agent.CHEAP_MODELS:
+        agent.CHAT_MODEL = agent.FALLBACK_MODEL
+        agent.save_config()
+        _note("Видеокарты нет — сразу включаю модель полегче")
+    else:
+        _note("Загружаю модель — это до минуты, дальше будет быстрее")
     try:
         ensure_model(agent.CHAT_MODEL)
     except ModelError:
-        return
+        pass
     ok, detail = probe(agent.CHAT_MODEL)
     if not ok:
+        _note("Настраиваю модель под твой ПК — это один раз, потом запомню")
         repair_chat_model(detail)
     else:
         switched = agent.tune_for_speed()

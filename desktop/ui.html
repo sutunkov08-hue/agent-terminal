@@ -425,9 +425,11 @@ const Aurora = {
       return;
     }
     dot.className = "dot " + (st.ok ? "on" : "off");
-    t.textContent = st.ok
-      ? "Ollama " + st.version + " · модель " + (st.model || "...")
-      : "Ollama устарела, обнови с ollama.com";
+    t.textContent = st.note
+      ? st.note
+      : st.ok
+        ? "Ollama " + st.version + " · модель " + (st.model || "...")
+        : "Ollama устарела, обнови с ollama.com";
     if (!st.ok) {
       warn.style.display = "block";
       warn.textContent = "⚠ Версия Ollama слишком старая для управления компьютером. Обнови с ollama.com.";

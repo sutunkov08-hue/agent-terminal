@@ -41,6 +41,34 @@ CONFIRM_COMMANDS = "--yes" not in sys.argv
 
 NUM_GPU = None
 
+# --- Запоминание подобранного железа/модели между запусками ---
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aurora_config.json")
+
+
+def _load_config() -> dict:
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config() -> None:
+    """Сохраняет выбранную модель и режим (CPU/GPU), чтобы не подбирать заново."""
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump({"num_gpu": NUM_GPU, "chat_model": CHAT_MODEL}, f)
+    except Exception:
+        pass
+
+
+_CFG = _load_config()
+if isinstance(_CFG.get("num_gpu"), int):
+    NUM_GPU = _CFG["num_gpu"]
+if _CFG.get("chat_model"):
+    CHAT_MODEL = _CFG["chat_model"]
+
 TOOLS = [
     {
         "type": "function",
@@ -434,6 +462,7 @@ def tune_for_speed():
         ok2, _d, tps2 = probe_speed(cheap)
         if ok2 and tps2 and tps2 >= tps * 1.4:
             CHAT_MODEL = cheap
+            save_config()
             return cheap
     return None
 
@@ -463,6 +492,7 @@ def repair_chat_model(last_detail: str = "") -> bool:
     if NUM_GPU != 0 and last_detail and looks_like_gpu_error(last_detail):
         ui.warn("Проблема с видеокартой. Переключаюсь на процессор (медленнее, но надёжно)...")
         NUM_GPU = 0
+        save_config()
         ok, detail = probe(CHAT_MODEL)
         if ok:
             ui.success("Модель работает на процессоре")
@@ -482,6 +512,7 @@ def repair_chat_model(last_detail: str = "") -> bool:
             ok, _d = probe(model)
             if ok:
                 CHAT_MODEL = model
+                save_config()
                 ui.success(f"Работаю на модели {model} — она влезает в твою память")
                 return True
         ui.error("Даже самая маленькая модель не поместилась в память.")
@@ -514,6 +545,7 @@ def repair_chat_model(last_detail: str = "") -> bool:
     ok, detail = probe(FALLBACK_MODEL)
     if ok:
         CHAT_MODEL = FALLBACK_MODEL
+        save_config()
         ui.success(f"Работаю на модели {FALLBACK_MODEL} (она легче)")
         return True
     if NUM_GPU != 0 and looks_like_gpu_error(detail):
@@ -522,6 +554,7 @@ def repair_chat_model(last_detail: str = "") -> bool:
         ok, _ = probe(FALLBACK_MODEL)
         if ok:
             CHAT_MODEL = FALLBACK_MODEL
+            save_config()
             ui.success(f"Работаю на модели {FALLBACK_MODEL} на процессоре")
             return True
     return False
@@ -619,6 +652,10 @@ def handle_model_error(e: ModelError) -> bool:
 
 def main() -> None:
     print()
+    if NUM_GPU == 0 and CHAT_MODEL not in CHEAP_MODELS:
+        CHAT_MODEL = FALLBACK_MODEL
+        save_config()
+        ui.info("Видеокарты нет — сразу включаю модель полегче, чтобы отвечала шустрее")
     ui.banner(CHAT_MODEL, VISION_MODEL)
 
     try:
