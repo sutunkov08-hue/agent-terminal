@@ -35,6 +35,8 @@ CHAT_MODEL = os.environ.get("AGENT_MODEL", "qwen2.5:7b")
 VISION_MODEL = os.environ.get("AGENT_VISION_MODEL", "qwen2.5vl:3b")
 VISION_FALLBACK = "llava:7b"
 FALLBACK_MODEL = "qwen2.5:3b"
+CHEAP_MODELS = ("qwen2.5:3b", "qwen2.5:1.5b")
+MIN_TPS = 3.0
 CONFIRM_COMMANDS = "--yes" not in sys.argv
 
 NUM_GPU = None
@@ -342,15 +344,18 @@ def ensure_model(model: str) -> None:
         pull_model(model)
 
 
-def chat(messages: list, model: str = None, with_tools: bool = True) -> dict:
+def chat(messages: list, model: str = None, with_tools: bool = True, max_tokens: int = None) -> dict:
     options = {"num_ctx": 4096}
     if NUM_GPU is not None:
         options["num_gpu"] = NUM_GPU
+    if max_tokens is not None:
+        options["num_predict"] = max_tokens
     payload = {
         "model": model or CHAT_MODEL,
         "messages": messages,
         "stream": False,
         "options": options,
+        "keep_alive": "30m",
     }
     if with_tools:
         payload["tools"] = TOOLS
@@ -366,10 +371,71 @@ def chat(messages: list, model: str = None, with_tools: bool = True) -> dict:
 
 def probe(model: str):
     try:
-        chat([{"role": "user", "content": "Say OK"}], model=model, with_tools=True)
+        chat(
+            [{"role": "user", "content": "Say OK"}],
+            model=model,
+            with_tools=True,
+            max_tokens=12,
+        )
         return True, ""
     except ModelError as e:
         return False, e.detail
+
+
+def probe_speed(model: str, max_tokens: int = 24):
+    options = {"num_ctx": 4096, "num_predict": max_tokens}
+    if NUM_GPU is not None:
+        options["num_gpu"] = NUM_GPU
+    try:
+        resp = requests.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": "Сколько будет 2+2? Ответь одним числом."}],
+                "stream": False,
+                "options": options,
+                "keep_alive": "30m",
+            },
+            timeout=600,
+        )
+        if resp.status_code != 200:
+            try:
+                detail = resp.json().get("error", "")
+            except Exception:
+                detail = ""
+            return False, detail or resp.text[:300], None
+        data = resp.json()
+        ec = data.get("eval_count")
+        ed = data.get("eval_duration")
+        tps = round(ec / (ed / 1e9), 1) if ec and ed else None
+        return True, "", tps
+    except ModelError as e:
+        return False, e.detail, None
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}", None
+
+
+def tune_for_speed():
+    """Returns the name of the faster model if switched, else None."""
+    global CHAT_MODEL
+    ok, detail, tps = probe_speed(CHAT_MODEL)
+    if not ok:
+        return None
+    if tps is None or tps >= MIN_TPS:
+        return None
+    print(f"\033[33mМодель {CHAT_MODEL} даёт только {tps} слов/сек на этом ПК — ищу быстрее...\033[0m")
+    for cheap in CHEAP_MODELS:
+        if cheap == CHAT_MODEL:
+            continue
+        try:
+            ensure_model(cheap)
+        except ModelError:
+            continue
+        ok2, _d, tps2 = probe_speed(cheap)
+        if ok2 and tps2 and tps2 >= tps * 1.4:
+            CHAT_MODEL = cheap
+            return cheap
+    return None
 
 
 def looks_like_gpu_error(detail: str) -> bool:
@@ -545,7 +611,11 @@ def main() -> None:
 
     with ui.Spinner("Проверяю модель"):
         ok, detail = probe(CHAT_MODEL)
-    if not ok:
+    if ok:
+        switched = tune_for_speed()
+        if switched:
+            ui.success(f"Переключился на {switched} — на твоём ПК она заметно быстрее")
+    else:
         ui.error(f"Модель {CHAT_MODEL} не работает: {detail}")
         if not repair_chat_model(detail):
             ui.error("Не получилось запустить модель автоматически.")

@@ -115,7 +115,12 @@ class Api:
             requests.get(f"{OLLAMA_URL}/api/tags", timeout=4)
             version = ollama_version()
             ok = version >= (0, 3, 0)
-            return {"ollama": True, "version": ".".join(map(str, version)), "ok": ok}
+            return {
+                "ollama": True,
+                "version": ".".join(map(str, version)),
+                "ok": ok,
+                "model": agent.CHAT_MODEL,
+            }
         except requests.ConnectionError:
             return {"ollama": False}
 
@@ -243,6 +248,7 @@ class Api:
             "tools": TOOLS,
             "stream": True,
             "options": options,
+            "keep_alive": "30m",
         }
         content_parts = []
         tool_calls = []
@@ -350,6 +356,11 @@ def warmup() -> None:
     ok, detail = probe(agent.CHAT_MODEL)
     if not ok:
         repair_chat_model(detail)
+    else:
+        switched = agent.tune_for_speed()
+        if switched:
+            print(f"[Аврора] переключилась на {switched} — на этом ПК она заметно быстрее")
+    API._emit("status", API.status())
 
 
 def main() -> None:
