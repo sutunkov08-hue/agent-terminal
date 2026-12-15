@@ -50,7 +50,6 @@ from agent import (
     execute,
     ollama_version,
     probe,
-    pull_model,
     repair_chat_model,
 )
 

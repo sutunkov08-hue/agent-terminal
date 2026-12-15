@@ -7,6 +7,7 @@ import time
 import requests
 
 import ui
+from ui import DIM, RESET
 from tools import (
     ask_vision,
     focus_window,
@@ -56,7 +57,6 @@ def _load_config() -> dict:
 
 def save_config() -> None:
     """Сохраняет выбранную модель и режим (CPU/GPU), чтобы не подбирать заново."""
-    global TUNED
     try:
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump({"num_gpu": NUM_GPU, "chat_model": CHAT_MODEL, "tuned": TUNED}, f)
@@ -453,7 +453,7 @@ def probe_speed(model: str, max_tokens: int = 24):
 
 def tune_for_speed():
     """Returns the name of the faster model if switched, else None."""
-    global CHAT_MODEL
+    global CHAT_MODEL, TUNED
     ok, detail, tps = probe_speed(CHAT_MODEL)
     if not ok:
         return None
@@ -692,6 +692,7 @@ def handle_model_error(e: ModelError) -> bool:
 
 
 def main() -> None:
+    global CHAT_MODEL, TUNED
     print()
     if NUM_GPU == 0 and CHAT_MODEL not in CHEAP_MODELS:
         CHAT_MODEL = FALLBACK_MODEL
