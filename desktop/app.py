@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 import uuid
 
 import requests
@@ -11,20 +12,40 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(BASE)
 sys.path.insert(0, ROOT)
 
-import webview
+LOG_FILE = os.path.join(BASE, "aurora_error.log")
+
+
+def log_error(stage: str, exc: BaseException) -> None:
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {stage}\n")
+            f.write(traceback.format_exc())
+    except Exception:
+        pass
+
+
+try:
+    import webview
+except ImportError as e:
+    log_error("import webview", e)
+    print("=" * 50)
+    print("Не удалось загрузить библиотеку pywebview.")
+    print("Установи её командой:  pip install pywebview")
+    print("Подробности ошибки:", os.path.join(BASE, "aurora_error.log"))
+    print("=" * 50)
+    try:
+        input("Нажми Enter для выхода...")
+    except Exception:
+        pass
+    sys.exit(1)
 
 import agent
 from agent import (
-    DANGEROUS,
-    FALLBACK_MODEL,
-    GPU_ERROR_WORDS,
-    OLLAMA_URL,
     SYSTEM_PROMPT,
     TOOLS,
     ModelError,
     ensure_model,
     execute,
-    model_exists,
     ollama_version,
     probe,
     pull_model,
@@ -147,63 +168,69 @@ class Api:
                 "updated": time.time(),
             }
             self.active_chat = cid
-        threading.Thread(target=self._generate, args=(cid, text), daemon=True).start()
+        threading.Thread(target=self._generate_safe, args=(cid, text), daemon=True).start()
         return {"ok": True, "chatId": cid}
 
     def _emit(self, event: str, *args) -> None:
         parts = ", ".join(js_str(a) for a in args)
         self.evaluate(f"Aurora.{event}({parts})")
 
+    def _generate_safe(self, cid: str, text: str) -> None:
+        try:
+            self._generate(cid, text)
+        except Exception:
+            log_error("generate", sys.exc_info()[1])
+            self._emit("assistant", cid, "✗ Внутренняя ошибка — подробности в desktop/aurora_error.log")
+        finally:
+            self.busy = False
+            self._emit("busy", cid, False)
+
     def _generate(self, cid: str, text: str) -> None:
         chat = STATE["chats"][cid]
         self.busy = True
         self.stop_flag = False
         self._emit("busy", cid, True)
-        try:
-            chat["messages"].append({"role": "user", "content": text})
-            chat["updated"] = time.time()
-            save_store()
-            self.sidebar()
+        chat["messages"].append({"role": "user", "content": text})
+        chat["updated"] = time.time()
+        save_store()
+        self.sidebar()
 
-            for _ in range(MAX_STEPS):
-                if self.stop_flag:
-                    self._emit("assistant", cid, "⏹ Остановлено пользователем.")
-                    break
-                assistant_msg, error = self._stream_round(cid)
+        for _ in range(MAX_STEPS):
+            if self.stop_flag:
+                self._emit("assistant", cid, "⏹ Остановлено пользователем.")
+                break
+            assistant_msg, error = self._stream_round(cid)
+            if error is not None:
+                if agent.handle_model_error(error):
+                    assistant_msg, error = self._stream_round(cid)
                 if error is not None:
-                    if agent.handle_model_error(error):
-                        assistant_msg, error = self._stream_round(cid)
-                    if error is not None:
-                        self._emit("assistant", cid, f"✗ Ошибка Ollama ({error.status}): {error.detail}")
-                        break
-                if assistant_msg is None:
+                    self._emit("assistant", cid, f"✗ Ошибка Ollama ({error.status}): {error.detail}")
                     break
-                chat["messages"].append(assistant_msg)
-                tool_calls = assistant_msg.get("tool_calls") or []
-                if not tool_calls:
-                    break
-                for call in tool_calls:
-                    fn = call.get("function", {})
-                    name = fn.get("name", "?")
-                    args = fn.get("arguments") or {}
-                    preview = ", ".join(f"{k}={v}" for k, v in list(args.items())[:3])
-                    self._emit("tool", cid, name, preview)
-                    try:
-                        result = execute(name, args)
-                    except Exception as err:
-                        result = f"Tool error: {err}"
-                    self._emit("toolResult", cid, str(result)[:600])
-                    chat["messages"].append({"role": "tool", "content": str(result), "name": name})
-                chat["updated"] = time.time()
-                save_store()
-            else:
-                self._emit("assistant", cid, "⚠ Достигнут лимит шагов на одно сообщение.")
+            if assistant_msg is None:
+                break
+            chat["messages"].append(assistant_msg)
+            tool_calls = assistant_msg.get("tool_calls") or []
+            if not tool_calls:
+                break
+            for call in tool_calls:
+                fn = call.get("function", {})
+                name = fn.get("name", "?")
+                args = fn.get("arguments") or {}
+                preview = ", ".join(f"{k}={v}" for k, v in list(args.items())[:3])
+                self._emit("tool", cid, name, preview)
+                try:
+                    result = execute(name, args)
+                except Exception as err:
+                    result = f"Tool error: {err}"
+                self._emit("toolResult", cid, str(result)[:600])
+                chat["messages"].append({"role": "tool", "content": str(result), "name": name})
             chat["updated"] = time.time()
             save_store()
-            self.sidebar()
-        finally:
-            self.busy = False
-            self._emit("busy", cid, False)
+        else:
+            self._emit("assistant", cid, "⚠ Достигнут лимит шагов на одно сообщение.")
+        chat["updated"] = time.time()
+        save_store()
+        self.sidebar()
 
     def _stream_round(self, cid: str):
         chat = STATE["chats"][cid]
@@ -233,7 +260,10 @@ class Api:
                     break
                 if not line:
                     continue
-                data = json.loads(line)
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
                 if "error" in data:
                     return None, ModelError(500, data["error"])
                 msg = data.get("message") or {}
@@ -250,6 +280,8 @@ class Api:
                     break
         except requests.ConnectionError:
             return None, ModelError(500, "Ollama перестала отвечать (connection refused)")
+        except Exception as e:
+            return None, ModelError(500, f"{type(e).__name__}: {e}")
         if content_parts:
             self._emit("delta", cid, "".join(content_parts))
         message = {"role": "assistant", "content": "".join(content_parts)}
@@ -285,6 +317,9 @@ class Api:
         return {"ok": True}
 
 
+API = Api()
+
+
 def gui_confirm(text: str) -> bool:
     rid = uuid.uuid4().hex
     entry = {"ev": threading.Event(), "result": False}
@@ -296,8 +331,6 @@ def gui_confirm(text: str) -> bool:
 
 
 agent.confirm = gui_confirm
-
-API = Api()
 
 
 def read_ui() -> str:
@@ -320,22 +353,38 @@ def warmup() -> None:
 
 
 def main() -> None:
-    api = Api()
-    API.window = None
-    window = webview.create_window(
-        "Аврора — ИИ-агент",
-        html=read_ui(),
-        js_api=api,
-        width=1150,
-        height=740,
-        min_size=(840, 560),
-        frameless=True,
-        easy_drag=False,
-        background_color="#0b0b10",
-    )
-    api.window = window
-    threading.Thread(target=warmup, daemon=True).start()
-    webview.start(debug=False)
+    try:
+        window = webview.create_window(
+            "Аврора — ИИ-агент",
+            html=read_ui(),
+            js_api=API,
+            width=1150,
+            height=740,
+            min_size=(840, 560),
+            frameless=True,
+            easy_drag=False,
+            background_color="#0b0b10",
+        )
+        API.window = window
+        threading.Thread(target=warmup, daemon=True).start()
+        webview.start(debug=False)
+    except Exception:
+        log_error("webview start", sys.exc_info()[1])
+        err = sys.exc_info()[1]
+        print("=" * 50)
+        print("Аврора не смогла запуститься. Причина:")
+        print(f"{type(err).__name__}: {err}")
+        if "webview2" in str(err).lower() or "corewebview2" in str(err).lower():
+            print()
+            print("Нужен Microsoft WebView2 Runtime.")
+            print("Скачай: https://developer.microsoft.com/microsoft-edge/webview2/")
+        print("Полный отчёт:", LOG_FILE)
+        print("=" * 50)
+        try:
+            input("Нажми Enter для выхода...")
+        except Exception:
+            pass
+        sys.exit(1)
 
 
 if __name__ == "__main__":

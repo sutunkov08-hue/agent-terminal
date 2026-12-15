@@ -77,6 +77,7 @@ timeout /t 3 /nobreak >nul
 
 echo [4/4] Запускаю агента...
 "!PYTHON_CMD!" -m pip install -r requirements.txt --quiet --disable-pip-version-check
+"!PYTHON_CMD!" -m pip install pywebview --quiet --disable-pip-version-check
 "!PYTHON_CMD!" "desktop\app.py"
 
 echo.
