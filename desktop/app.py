@@ -86,24 +86,36 @@ def js_str(value) -> str:
 
 def describe_image(image_b64: str, question: str = ""):
     """Спрашивает у vision-модели, что на картинке. None при ошибке."""
+    prompt = question or "Подробно опиши, что на изображении."
+    content = _vision_request(image_b64, prompt, agent.VISION_MODEL)
+    if content is None:
+        fallback = getattr(agent, "VISION_FALLBACK", "")
+        if fallback and fallback != agent.VISION_MODEL:
+            content = _vision_request(image_b64, prompt, fallback)
+            if content is not None:
+                agent.VISION_MODEL = fallback
+    return content
+
+
+def _vision_request(image_b64: str, prompt: str, model: str):
     try:
-        ensure_model(agent.VISION_MODEL)
+        ensure_model(model)
     except Exception:
         log_error("vision pull", sys.exc_info()[1])
     try:
         resp = requests.post(
             f"{OLLAMA_URL}/api/chat",
             json={
-                "model": agent.VISION_MODEL,
+                "model": model,
                 "messages": [
                     {
                         "role": "user",
-                        "content": (question or "Подробно опиши, что на изображении."),
+                        "content": prompt,
                         "images": [image_b64],
                     }
                 ],
                 "stream": False,
-                "options": {"num_ctx": 4096},
+                "options": {"num_ctx": 2048},
                 "keep_alive": "30m",
             },
             timeout=600,

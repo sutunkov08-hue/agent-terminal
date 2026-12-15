@@ -33,9 +33,9 @@ except ImportError:
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 CHAT_MODEL = os.environ.get("AGENT_MODEL", "qwen2.5:7b")
 VISION_MODEL = os.environ.get("AGENT_VISION_MODEL", "qwen2.5vl:3b")
-VISION_FALLBACK = "llava:7b"
+VISION_FALLBACK = "moondream"
 FALLBACK_MODEL = "qwen2.5:3b"
-CHEAP_MODELS = ("qwen2.5:3b", "qwen2.5:1.5b")
+CHEAP_MODELS = ("qwen2.5:3b", "qwen2.5:1.5b", "qwen2.5:0.5b")
 MIN_TPS = 3.0
 CONFIRM_COMMANDS = "--yes" not in sys.argv
 
@@ -443,6 +443,20 @@ def looks_like_gpu_error(detail: str) -> bool:
     return any(w in low for w in GPU_ERROR_WORDS)
 
 
+OOM_WORDS = (
+    "failed to allocate",
+    "unable to allocate",
+    "out of memory",
+    "not enough memory",
+    "memory required",
+)
+
+
+def looks_like_oom(detail: str) -> bool:
+    low = (detail or "").lower()
+    return any(w in low for w in OOM_WORDS)
+
+
 def repair_chat_model(last_detail: str = "") -> bool:
     global NUM_GPU, CHAT_MODEL
 
@@ -454,6 +468,25 @@ def repair_chat_model(last_detail: str = "") -> bool:
             ui.success("Модель работает на процессоре")
             return True
         last_detail = detail
+
+    if last_detail and looks_like_oom(last_detail):
+        ui.warn("Твоему ПК не хватило памяти для этой модели. Перехожу на поменьше...")
+        for model in CHEAP_MODELS:
+            if model == CHAT_MODEL:
+                continue
+            try:
+                ensure_model(model)
+            except ModelError as e:
+                ui.error(f"{model}: не удалось скачать ({e.detail})")
+                continue
+            ok, _d = probe(model)
+            if ok:
+                CHAT_MODEL = model
+                ui.success(f"Работаю на модели {model} — она влезает в твою память")
+                return True
+        ui.error("Даже самая маленькая модель не поместилась в память.")
+        ui.info("Закрой лишние программы (браузер, игры) и попробуй снова.")
+        return False
 
     ui.warn("Перекачиваю модель заново...")
     try:
